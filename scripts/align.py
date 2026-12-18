@@ -34,6 +34,18 @@ CUE_WORDS = {
     # cooking video it is nearly always "a little")
     "तोड़ा", "तोड़ी", "तोड़े", "तोडा", "तोडी", "तोडे",
 }
+# An exact amount said right after a vague word ("थोड़ा सा आधा चम्मच") beats any hand reading:
+# in real videos her hands are often holding the spoon or jar, not showing a size.
+MEASURE_WORDS = {
+    "चम्मच", "चमच", "चम्च", "सम्मच", "कटोरी", "कटोरा", "चुटकी", "ग्राम", "कप", "गिलास", "मुट्ठी",
+    "spoon", "spoons", "chammach", "katori", "chutki", "cup", "cups", "gram", "grams", "tsp", "tbsp",
+}
+QUANTITY_WORDS = {
+    "एक", "दो", "तीन", "चार", "पांच", "आधा", "आधी", "आदा", "आदी", "डेढ़", "डेढ", "देड", "डेड", "ढाई", "पाव", "सवा",
+    "ek", "do", "teen", "aadha", "adha", "dedh", "half", "one", "two",
+}
+SAID_AMOUNT_WORDS = 4           # look this many words past the vague word for an exact amount
+SAID_AMOUNT_S = 2.5             # ...said within this many seconds of it
 SENTENCE_END = set("।.?!|")
 BEFORE_S, AFTER_S = 0.4, 1.2   # look at hands from just before the word to a bit after it
 SEGMENT_GAP_S = 1.2            # a pause this long starts a new step
@@ -55,6 +67,37 @@ CUE_NORM = {norm(w) for w in CUE_WORDS}
 
 def is_cue(word: str) -> bool:
     return norm(word) in CUE_NORM
+
+
+MEASURE_NORM = {norm(w) for w in MEASURE_WORDS}
+QUANTITY_NORM = {norm(w) for w in QUANTITY_WORDS}
+
+
+def is_quantity(word: str) -> bool:
+    n = norm(word)
+    return n in QUANTITY_NORM or (bool(n) and n.isdigit())
+
+
+def said_amount(words: list[dict], i: int, j: int) -> tuple[str, int] | None:
+    """An exact amount she says with the vague phrase words[i..j]: ("आधा चम्मच", index of its last word).
+
+    Either the vague word is itself a measure with a number before it ("एक चुटकी"), or a
+    number + measure follows within a few words ("थोड़ा सा आधा चम्मच").
+    """
+    if norm(words[i]["word"]) in MEASURE_NORM and i > 0 and is_quantity(words[i - 1]["word"]):
+        return f"{words[i - 1]['word']} {words[i]['word']}", j
+    q = None
+    for k in range(j + 1, min(len(words), j + 1 + SAID_AMOUNT_WORDS)):
+        if words[k]["start"] - words[j]["end"] > SAID_AMOUNT_S:
+            break
+        if is_quantity(words[k]["word"]):
+            q = k if q is None else q
+        elif norm(words[k]["word"]) in MEASURE_NORM and q is not None:
+            text = " ".join(w["word"] for w in words[q:k + 1])
+            return "".join(c for c in text if c not in ",।.?!|").strip(), k
+        elif q is not None:
+            q = None  # a number not followed by a measure ("एक मिनट"): keep looking
+    return None
 
 
 def load(out_dir: Path) -> tuple[list[dict], list[dict]]:
@@ -166,10 +209,13 @@ def align(words: list[dict], frames: list[dict], debug: bool = False, visual: di
                 j += 1
             phrase = " ".join(x["word"] for x in words[i:j + 1])
             g = gesture_near(frames, w["start"], words[j]["end"], debug)
-            cues.append({
-                "phrase": phrase, "start": w["start"], "end": words[j]["end"], "word_ids": list(range(i, j + 1)),
-                **g, **{"amount_guess": amount_for(g["gesture"])["amount"]},
-            })
+            cue = {"phrase": phrase, "start": w["start"], "end": words[j]["end"], "word_ids": list(range(i, j + 1)),
+                   **g, "amount_guess": amount_for(g["gesture"])["amount"]}
+            said = said_amount(words, i, j)
+            if said:
+                cue["said_amount"], cue["amount_guess"] = said[0], f"{said[0]} (she says)"
+                j = max(j, said[1])  # "थोड़ा सा एक चुटकी" is one cue, not two
+            cues.append(cue)
             i = j + 1
         else:
             i += 1

@@ -800,3 +800,24 @@ def test_knob_tracker_follows_a_moving_camera():
     assert 1.1 < w / (160 * (1 + 2 * watch_stove.TRACK_PAD)) < 1.5 and score > 0.5
     crop = watch_stove.crop_box(moved, (x, y, w, h))
     assert watch_stove.KNOB_CROP_MIN <= crop.shape[1] <= watch_stove.KNOB_CROP_MAX
+
+
+def timed_words(text, start=0.0, step=0.4):
+    return [{"word": w, "start": round(start + n * step, 2), "end": round(start + n * step + 0.35, 2)}
+            for n, w in enumerate(text.split())]
+
+
+def test_align_prefers_the_amount_she_says():
+    words = (timed_words("उसमें तोड़ा सा एक चुटकी जीरा।", 0) + timed_words("थोड़ा सा आदा चम्मच गर्म मसाला,", 10)
+             + timed_words("थोड़ी सी हल्डी, थोड़ा एक मिनट तक भूनें।", 20) + timed_words("कडाई में 1 -2 सम्मच तेल", 30))
+    cues = align.align(words, [])["cues"]
+    assert [c["phrase"] for c in cues] == ["तोड़ा सा", "थोड़ा सा", "थोड़ी सी", "थोड़ा"]  # one cue for "सा एक चुटकी"
+    assert cues[0]["said_amount"] == "एक चुटकी" and cues[0]["amount_guess"] == "एक चुटकी (she says)"
+    assert cues[1]["said_amount"] == "आदा चम्मच"
+    assert "said_amount" not in cues[2]        # "थोड़ी सी हल्दी": the amount is only in her hands
+    assert "said_amount" not in cues[3]        # "एक मिनट" is a time, not an amount
+    assert align.said_amount(words, *[i for i, w in enumerate(words) if w["word"] == "चुटकी"] * 2) == ("एक चुटकी",
+        [i for i, w in enumerate(words) if w["word"] == "चुटकी"][0])
+    aligned = align.align(words, [])
+    prompt = make_recipe.build_prompt(aligned)
+    assert "names the amount herself: 'आदा चम्मच'" in prompt

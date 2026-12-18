@@ -43,6 +43,9 @@ Rules:
   Leave her_words empty for a step she never spoke.
 - Keep her sensory cues (colour, smell, sound, texture: "jab tak ghee alag na ho jaye") as their own field. They matter more than times.
 - For a vague amount with a hand gesture, call amount_for_gesture and use its answer, marked "about".
+  If she names the amount herself, use her words. Her hands are often holding a spoon or jar, so a gesture seen
+  with few frames or low agreement is weak evidence. Not every "थोड़ा" is an amount ("थोड़ा फ्राई करें" means fry
+  a little): read her sentence.
 - Heat: the video notes give heat settings as time ranges, read from the flame, the knob or a display.
   Give each step the setting in force at its time, with heat_source "on_screen". Before the first reading
   the heat is not known.
@@ -166,8 +169,12 @@ def build_prompt(aligned: dict, visual: dict | None = None, reference: str | Non
         for n in s.get("cues", []):
             c = aligned["cues"][n]
             seen = f"; the camera sees her add: {c['seen_adding']}" if c.get("seen_adding") else ""
-            lines.append(f"    -> at {c['start']:.1f}s she says '{c['phrase']}' and her hand shows: {c['gesture']} "
-                         f"(seen in {c['frames_seen']} frames, agreement {c['agreement']}){seen}")
+            if c.get("said_amount"):
+                lines.append(f"    -> at {c['start']:.1f}s she says '{c['phrase']}' and names the amount herself: "
+                             f"'{c['said_amount']}' (use her words, source said){seen}")
+            else:
+                lines.append(f"    -> at {c['start']:.1f}s she says '{c['phrase']}' and her hand shows: {c['gesture']} "
+                             f"(seen in {c['frames_seen']} frames, agreement {c['agreement']}){seen}")
     lines += add_lines(aligned)
     lines += visual_lines(visual)
     lines += notes_lines(notes)
