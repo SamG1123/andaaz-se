@@ -30,6 +30,9 @@ CUE_WORDS = {
     "इतना", "इतनी", "इतने", "थोड़ा", "थोड़ी", "थोड़े", "थोडा", "थोडी", "थोडे", "जरा", "ज़रा",
     "चुटकी", "मुट्ठी", "मुठ्ठी", "अंदाज", "अंदाज़", "अंदाजे", "अंदाज़े", "अंदाज़न", "हिसाब",
     "itna", "itni", "thoda", "thodi", "chutki", "mutthi", "andaaz", "andaz",
+    # how Whisper often writes थोड़ा: without the aspiration (तोड़ा also means "broke", but in a
+    # cooking video it is nearly always "a little")
+    "तोड़ा", "तोड़ी", "तोड़े", "तोडा", "तोडी", "तोडे",
 }
 SENTENCE_END = set("।.?!|")
 BEFORE_S, AFTER_S = 0.4, 1.2   # look at hands from just before the word to a bit after it

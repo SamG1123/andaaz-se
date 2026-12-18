@@ -228,6 +228,7 @@ def test_cue_words_with_nukta():
     assert align.is_cue("थोड़ा") and align.is_cue("थोडा") and align.is_cue("ज़रा,") and not align.is_cue("घी")
     assert align.is_cue("\u0925\u094b\u095c\u093e")  # थोड़ा with ड़ as one character (U+095C)
     assert align.is_cue("\u095b\u0930\u093e")  # ज़रा with ज़ as one character (U+095B)
+    assert align.is_cue("तोड़ा") and align.is_cue("तोड़ी")  # Whisper's spelling of थोड़ा / थोड़ी
 
 
 # ---------- day 3: recipe agent (no Bedrock call) ----------
