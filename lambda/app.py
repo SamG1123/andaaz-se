@@ -45,14 +45,16 @@ def read_json(key):
 def hand_stills(bucket, vid):
     """One entry per amount cue that has a still, with a link valid for an hour (the bucket stays private)."""
     aligned = read_json(f"results/{vid}/aligned.json") or {}
+    items = [(c.get("phrase", ""), c.get("start"), c) for c in aligned.get("cues", [])]
+    items += [(f"(not said) {a.get('looks_like', '')}", a.get("t"), a) for a in aligned.get("adds", [])]
     out = []
-    for c in aligned.get("cues", []):
+    for phrase, at, c in sorted(items, key=lambda x: x[1] or 0):
         if not c.get("still"):
             continue
         url = s3().generate_presigned_url("get_object", ExpiresIn=3600,
                                           Params={"Bucket": bucket, "Key": f"results/{vid}/{c['still']}"})
-        out.append({"phrase": c.get("phrase", ""), "gesture": c.get("gesture", ""),
-                    "amount": c.get("amount_guess", ""), "at": c.get("start"), "image": url})
+        out.append({"phrase": phrase, "gesture": c.get("gesture", ""),
+                    "amount": c.get("amount_guess", ""), "at": at, "image": url})
     return out
 
 
@@ -116,6 +118,9 @@ PAGE = """<!doctype html>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const key = new URLSearchParams(location.search).get("key") || "";
+const TAGS = {gesture: '<span class="tag">from her hands</span>', on_screen: '<span class="tag">seen on video, not said</span>',
+  told_later: '<span class="tag">she told us later</span>', filled_in: '<span class="fill">filled in, not from her</span>'};
+const HEAT = {on_screen: " (seen on video)", filled_in: " (filled in)", told_later: " (she told us later)", said: " (she said)"};
 const fail = text => { $("msg").textContent = text; $("go").disabled = false; };
 $("go").onclick = async () => {
   const f = $("file").files[0]; if (!f) { $("msg").textContent = "Pick an mp4 first."; return; }
@@ -147,11 +152,11 @@ async function poll(id, misses) {
 function show(r, hands) {
   $("go").disabled = false;
   let h = `<div class="box"><h2>${esc(r.title)} ${r.title_hindi ? "(" + esc(r.title_hindi) + ")" : ""}</h2><h3>Ingredients</h3><ul>`;
-  for (const i of r.ingredients || []) h += `<li><b>${esc(i.name)}</b>: ${esc(i.amount)} ${i.source === "gesture" ? '<span class="tag">from her hands</span>' : i.source === "filled_in" ? '<span class="fill">filled in, not from her</span>' : ""}</li>`;
+  for (const i of r.ingredients || []) h += `<li><b>${esc(i.name)}</b>: ${esc(i.amount)} ${TAGS[i.source] || ""}</li>`;
   h += "</ul><h3>Steps</h3><ol>";
-  for (const s of r.steps || []) h += `<li>${esc(s.instruction)}${s.source === "on_screen" ? ' <span class="tag">seen on video</span>' : s.source === "filled_in" ? ' <span class="fill">filled in, not from her</span>' : ""}`
+  for (const s of r.steps || []) h += `<li>${esc(s.instruction)}${s.source !== "her_words" && TAGS[s.source] ? " " + TAGS[s.source] : ""}`
     + (s.her_words ? `<br><span class="her">"${esc(s.her_words)}"</span>` : "")
-    + (s.heat ? `<br><span class="heat">Flame: ${esc(s.heat)}${s.heat_source === "on_screen" ? " (seen on video)" : s.heat_source === "filled_in" ? " (filled in)" : ""}</span>` : "")
+    + (s.heat ? `<br><span class="heat">Flame: ${esc(s.heat)}${HEAT[s.heat_source] || ""}</span>` : "")
     + (s.cue ? `<br><span class="cue">Watch for: ${esc(s.cue)}</span>` : "")
     + (s.filled_note ? `<br><span class="fill">Filled in: ${esc(s.filled_note)}</span>` : "") + "</li>";
   h += "</ol>";

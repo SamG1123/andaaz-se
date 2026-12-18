@@ -102,11 +102,29 @@ python -m pytest -q tests
 | Script | What it does |
 |---|---|
 | `scripts/prep_video.py data/my_halwa.mp4` | steadies a shaky phone video (ffmpeg deshake), scales its long side to 1280 px (portrait or landscape) and fixes the frame rate at 30 fps so hand times line up with word times; no AWS |
-| `scripts/watch_stove.py data/my_halwa_steady.mp4 --out out/my_halwa` | keeps the sharpest frame every 5 s and writes `visual.json` (flame level, pan) for you to fill, or with `--describe` has Bedrock read the frames |
-| `scripts/align.py out/test_clip --video data/test_clip.mp4` | finds the vague amount words, reads her hand shape around each, writes `aligned.json` and a still per cue |
-| `scripts/make_recipe.py out/test_clip [--reference ref.txt]` | Strands agent on Amazon Bedrock (Nova Lite) writes `recipe.json` and `recipe.md`. Every detail is labelled: her words, from her hands, seen on video, or filled in (not from her, with where it came from) |
+| `scripts/watch_stove.py data/my_halwa_steady.mp4 --out out/my_halwa` | keeps the sharpest frame every 3 s and writes `visual.json` (heat, pan, anything being added) for you to fill, or with `--describe` has Bedrock (or `--provider ollama`) read the frames |
+| `scripts/align.py out/test_clip --video data/test_clip.mp4` | finds the vague amount words and the moments she adds something without naming it, reads her hand shape around each, writes `aligned.json` and a still per cue. Run it after `watch_stove.py` |
+| `scripts/make_recipe.py out/test_clip [--reference ref.txt]` | Strands agent on Amazon Bedrock (Nova Lite) writes `recipe.json` and `recipe.md`. Every detail is labelled: her words, from her hands, seen on video, she told us later, or filled in (not from her, with where it came from). Open questions go to `notes.json` |
 | `lambda/app.py` | the upload page, one Lambda function with a function URL. Set `BUCKET`, and `UPLOAD_KEY` to a secret word so strangers can't run up your AWS bill; then share `<function url>/?key=<word>`. The Lambda role needs `s3:PutObject` and `s3:GetObject` on the bucket |
 | `scripts/worker.py --bucket ...` | watches `uploads/` in S3 and runs every step for each new video |
+
+### Flame hidden, but the knob is visible
+
+1. `python scripts/watch_stove.py data/my_halwa_steady.mp4 --out out/my_halwa --find-knob` writes `knob_finder.jpg`, a frame with a pixel grid. Read the knob's box from it, a little larger than the knob.
+2. Add `--knob-box X,Y,W,H` and describe how your knob works, since stoves differ (on many Indian gas stoves: off points up, a quarter turn left is high, pointing down is low):
+   ```bash
+   python scripts/watch_stove.py data/my_halwa_steady.mp4 --out out/my_halwa --describe \
+       --knob-box 880,610,120,120 --knob "front-right knob; off = pointing up; high = quarter turn left; low = pointing down"
+   ```
+   Every frame goes to the model with a close-up of the knob. Readings where her hand covers the knob count as unknown.
+3. Heat is treated as a setting: each reading holds until a different one, and one odd reading between two agreeing ones is dropped as camera shake. Filling `visual.json` by hand, you only need to note the moments she turns the knob.
+
+### She adds something without saying what or how much
+
+- `watch_stove.py --describe` also notes, per frame, whether something is going into the pan, what it looks like ("yellow powder") and how ("pinch from fingers"). By hand: fill `adding` and `add_how` in `visual.json`.
+- `align.py` reads her hand shape at each of those moments, so the amount can still come from her hands.
+- The recipe lists it by its look with a guess, e.g. "yellow powder (looks like turmeric)", marked "seen on video, not said", and asks about it under "Ask her about".
+- Then ask her: `make_recipe.py` writes every open question to `notes.json`. Fill in her answers and run it again; they appear as "she told us later".
 
 The full step-by-step build guide, with AWS setup and costs, is in the Claude Doc "Andaaz Se build guide".
 

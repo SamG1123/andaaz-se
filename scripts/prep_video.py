@@ -46,7 +46,16 @@ def run(args: argparse.Namespace) -> Path:
     return out
 
 
+def utf8_output() -> None:
+    """Hindi text in output crashes on Windows when it is piped or logged (cp1252); write UTF-8 instead."""
+    import sys
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main(argv=None) -> None:
+    utf8_output()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("video")
     p.add_argument("--out", default=None)

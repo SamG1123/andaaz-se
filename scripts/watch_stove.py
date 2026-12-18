@@ -1,35 +1,74 @@
 #!/usr/bin/env python3
-"""Notes on what the camera shows but she doesn't say: flame level and what's in the pan.
+"""Notes on what the camera shows but she doesn't say: the heat, what's in the pan, and
+anything she adds without naming it.
 
 Step 1 (laptop, no AWS): pick the sharpest frame in every few seconds. A shaky camera
 blurs many frames, so blurry ones are skipped. Frames go to <out>/frames/.
 
 Step 2, one of:
-  --describe   Amazon Bedrock (Nova Lite, which can read images) looks at the frames and writes
-               visual.json: flame level and the pan's state at each time.
-  (default)    without --describe, visual.json is written with blanks for you to fill in by
-               watching the video. Fill only the moments that matter; leave the rest blank.
+  --describe   an image model looks at the frames and writes visual.json: the heat, the pan,
+               and whether something is being added (and what it looks like, and how).
+               Amazon Bedrock (Nova Lite) by default; --provider ollama uses a local vision
+               model (e.g. qwen2.5vl) if AWS is unavailable.
+  (default)    visual.json is written with blanks for you to fill in by watching the video.
+               Fill only the moments that matter; leave the rest blank.
+
+Flame hidden, knob visible? Tell it how your knob works and where it is:
+  1. python scripts/watch_stove.py VIDEO --out OUT --find-knob
+     writes OUT/knob_finder.jpg, a frame with a pixel grid, to read the knob's box from.
+  2. add  --knob-box X,Y,W,H  (pixels in the video, a little larger than the knob) and
+          --knob "front-right knob; off = pointing up; high = quarter turn left; low = pointing down"
+     Each frame then goes to the model with a close-up of the knob and your description.
+
+Heat is a setting: she turns the knob and leaves it. make_recipe.py carries each reading
+forward until the next one, so you only need to note the moments she changes it.
 
 make_recipe.py reads visual.json and marks these details "seen on video", not as her words.
+align.py (run it after this) reads the hands at each "adding" moment to estimate the amount.
 
 Examples:
   python scripts/watch_stove.py data/my_recording_steady.mp4 --out out/my_recording
-  python scripts/watch_stove.py data/my_recording_steady.mp4 --out out/my_recording --describe --region us-east-1
+  python scripts/watch_stove.py data/my_recording_steady.mp4 --out out/my_recording --describe --region us-east-1 \\
+      --knob-box 880,610,120,120 --knob "off = pointing up; high = turned left; low = pointing down"
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import re
 from pathlib import Path
 
 HEATS = ["off", "low", "medium", "high", "unknown"]
+KNOWN_HEATS = {"off", "low", "medium", "high"}
+HEAT_FROM = ["flame", "knob", "display", "none"]
 DEFAULT_MODEL = "amazon.nova-lite-v1:0"
+DEFAULT_OLLAMA_VISION = "qwen2.5vl:7b"
+KNOB_CROP_MIN = 256  # knob close-ups are scaled up to at least this many pixels wide
 
 DESCRIBE_PROMPT = """These are frames from a home cooking video, each labelled with its time in seconds.
-For each frame, look at the stove and the pan. Answer with a JSON array only, one object per frame:
-{"t": <seconds>, "heat": "off" | "low" | "medium" | "high" | "unknown", "pan": "<what is in the pan and how it looks, under 15 words>", "evidence": "<what you saw that shows the heat, under 12 words>"}
-Judge heat from the flame size and colour, or a dial or induction display if one shows. Use "unknown" when the flame or display is not visible. Do not guess."""
+For each frame, look at the stove, the pan and her hands. Answer with a JSON array only, one object per frame:
+{"t": <seconds>, "heat": "off" | "low" | "medium" | "high" | "unknown", "heat_from": "flame" | "knob" | "display" | "none",
+ "pan": "<what is in the pan and how it looks, under 15 words>",
+ "adding": "<if something is going into the pan in this frame: what it looks like, e.g. 'yellow powder', 'white grains', 'chopped green leaves', 'pale liquid'; else empty>",
+ "add_how": "<if adding: how, e.g. 'pinch from fingers', 'one spoon', 'poured from a small bowl', 'handful'; else empty>",
+ "evidence": "<what you saw that shows the heat, under 12 words>"}
+Judge heat from the flame size and colour, or a knob, dial or induction display if one shows. Use "unknown" when none
+of these can be seen, or a hand covers the knob. Describe added things by how they look; do not name an ingredient
+you cannot be sure of. Do not guess."""
+
+KNOB_PROMPT = """
+The flame may be hidden, but the stove knob is visible. The person who filmed it says the knob works like this:
+{knob}
+After each frame comes a close-up of that knob. Read its position against this description and set heat_from "knob".
+If the close-up is blurred or a hand is on the knob, use "unknown"."""
+
+
+def describe_prompt(knob: str | None = None, with_crops: bool = False) -> str:
+    text = DESCRIBE_PROMPT
+    if knob or with_crops:
+        text += KNOB_PROMPT.format(knob=knob or "(no description given: read the marks on the knob if any)")
+    return text
 
 
 def sharpness(gray) -> float:
@@ -37,12 +76,41 @@ def sharpness(gray) -> float:
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
 
-def pick_frames(video: str, frames_dir: Path, every: float, min_sharp: float, width: int = 768) -> list[dict]:
-    """The sharpest frame in each window of `every` seconds, skipping windows where all are blurred."""
+def parse_box(text: str | None) -> tuple[int, int, int, int] | None:
+    if not text:
+        return None
+    try:
+        x, y, w, h = (int(round(float(v))) for v in text.split(","))
+    except ValueError:
+        raise SystemExit(f"--knob-box needs four numbers X,Y,W,H, got {text!r}")
+    if w <= 0 or h <= 0:
+        raise SystemExit("--knob-box width and height must be above 0")
+    return x, y, w, h
+
+
+def crop_box(frame, box):
+    """The knob region from a full-size frame, clipped to the picture and scaled up for the model."""
+    import cv2
+    x, y, w, h = box
+    fh, fw = frame.shape[:2]
+    x0, y0, x1, y1 = max(0, x), max(0, y), min(fw, x + w), min(fh, y + h)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    crop = frame[y0:y1, x0:x1]
+    if crop.shape[1] < KNOB_CROP_MIN:
+        scale = KNOB_CROP_MIN / crop.shape[1]
+        crop = cv2.resize(crop, (KNOB_CROP_MIN, int(round(crop.shape[0] * scale))), interpolation=cv2.INTER_CUBIC)
+    return crop
+
+
+def pick_frames(video: str, frames_dir: Path, every: float, min_sharp: float, width: int = 768,
+                knob_box=None) -> list[dict]:
+    """The sharpest frame in each window of `every` seconds, skipping windows where all are blurred.
+    With knob_box, also saves a close-up of the knob from the full-size frame."""
     import cv2
     cap = cv2.VideoCapture(video)
     if not cap.isOpened():
-        raise SystemExit(f"Can't open {video}")
+        raise RuntimeError(f"Can't open {video}")
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     frames_dir.mkdir(parents=True, exist_ok=True)
     picked, best, window, idx = [], None, 0, 0
@@ -50,12 +118,18 @@ def pick_frames(video: str, frames_dir: Path, every: float, min_sharp: float, wi
     def flush(b):
         if b and b[0] >= min_sharp:
             score, t, frame = b
+            stem = f"t_{int(round(t * 10)):06d}"  # tenths of a second, so short --every values never collide
+            entry = {"t": round(t, 1), "file": f"frames/{stem}.jpg", "sharpness": round(score, 1)}
+            if knob_box:
+                crop = crop_box(frame, knob_box)
+                if crop is not None:
+                    cv2.imwrite(str(frames_dir / f"{stem}_knob.jpg"), crop, [cv2.IMWRITE_JPEG_QUALITY, 90])
+                    entry["knob_file"] = f"frames/{stem}_knob.jpg"
             h, w = frame.shape[:2]
             if w > width:
                 frame = cv2.resize(frame, (width, int(h * width / w)))
-            name = f"t_{int(round(t)):05d}.jpg"
-            cv2.imwrite(str(frames_dir / name), frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
-            picked.append({"t": round(t, 1), "file": f"frames/{name}", "sharpness": round(score, 1)})
+            cv2.imwrite(str(frames_dir / f"{stem}.jpg"), frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            picked.append(entry)
 
     while True:
         ok, frame = cap.read()
@@ -76,6 +150,35 @@ def pick_frames(video: str, frames_dir: Path, every: float, min_sharp: float, wi
     flush(best)
     cap.release()
     return picked
+
+
+def find_knob(video: str, out_dir: Path, at: float | None = None) -> Path:
+    """Save one full-size frame with a labelled pixel grid, to read the knob's X,Y,W,H from."""
+    import cv2
+    cap = cv2.VideoCapture(video)
+    if not cap.isOpened():
+        raise RuntimeError(f"Can't open {video}")
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    frame_no = int(at * fps) if at is not None else total // 2
+    cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, frame_no))
+    ok, img = cap.read()
+    cap.release()
+    if not ok:
+        raise RuntimeError(f"Couldn't read a frame from {video}")
+    h, w = img.shape[:2]
+    for x in range(0, w, 50):
+        cv2.line(img, (x, 0), (x, h), (0, 255, 255) if x % 100 == 0 else (0, 140, 140), 1)
+        if x % 100 == 0:
+            cv2.putText(img, str(x), (x + 2, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
+    for y in range(0, h, 50):
+        cv2.line(img, (0, y), (w, y), (0, 255, 255) if y % 100 == 0 else (0, 140, 140), 1)
+        if y % 100 == 0 and y:
+            cv2.putText(img, str(y), (2, y - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / "knob_finder.jpg"
+    cv2.imwrite(str(path), img)
+    return path
 
 
 def parse_json_array(text: str) -> list[dict]:
@@ -100,61 +203,180 @@ def to_seconds(value, default: float = -1.0) -> float:
 
 def clean(note: dict) -> dict:
     heat = str(note.get("heat", "unknown")).lower().strip()
-    return {"t": to_seconds(note.get("t"), 0.0), "heat": heat if heat in HEATS else "unknown",
-            "pan": str(note.get("pan", ""))[:120], "evidence": str(note.get("evidence", ""))[:120]}
+    heat = heat if heat in HEATS else "unknown"
+    heat_from = str(note.get("heat_from", "")).lower().strip()
+    heat_from = heat_from if heat_from in HEAT_FROM else ("none" if heat == "unknown" else "flame")
+    adding = str(note.get("adding") or "").strip()
+    if adding.lower() in ("none", "nothing", "no", "n/a", "-"):
+        adding = ""
+    return {"t": to_seconds(note.get("t"), 0.0), "heat": heat, "heat_from": heat_from,
+            "pan": str(note.get("pan") or "")[:120], "adding": adding[:80],
+            "add_how": str(note.get("add_how") or "")[:80] if adding else "",
+            "evidence": str(note.get("evidence") or "")[:120]}
 
 
-def describe(frames: list[dict], out_dir: Path, client, model_id: str, batch: int = 8) -> list[dict]:
+def blank_note(t: float) -> dict:
+    return {"t": t, "heat": "unknown", "heat_from": "none", "pan": "", "adding": "", "add_how": "", "evidence": ""}
+
+
+def image_block(path: Path) -> dict:
+    return {"image": {"format": "jpeg", "source": {"bytes": path.read_bytes()}}}
+
+
+def describe(frames: list[dict], out_dir: Path, client, model_id: str, batch: int = 8,
+             knob: str | None = None) -> list[dict]:
+    with_crops = any("knob_file" in f for f in frames)
+    if with_crops:
+        batch = max(1, min(batch, 5))  # two pictures per frame; keep each request small
+    prompt = describe_prompt(knob, with_crops)
     notes = []
     for i in range(0, len(frames), batch):
         chunk = frames[i:i + batch]
-        content = [{"text": DESCRIBE_PROMPT}]
+        content = [{"text": prompt}]
         for f in chunk:
             content.append({"text": f"Frame at {f['t']} seconds:"})
-            content.append({"image": {"format": "jpeg", "source": {"bytes": (out_dir / f["file"]).read_bytes()}}})
+            content.append(image_block(out_dir / f["file"]))
+            if f.get("knob_file"):
+                content.append({"text": f"Knob close-up at {f['t']} seconds:"})
+                content.append(image_block(out_dir / f["knob_file"]))
         resp = client.converse(modelId=model_id, messages=[{"role": "user", "content": content}],
-                               inferenceConfig={"temperature": 0.0, "maxTokens": 1500})
+                               inferenceConfig={"temperature": 0.0, "maxTokens": 2000})
         text = "".join(b.get("text", "") for b in resp["output"]["message"]["content"])
         got = {round(to_seconds(n.get("t")), 1): clean(n) for n in parse_json_array(text)}
         for f in chunk:  # one note per frame we sent, even if the model skipped one
-            notes.append(got.get(f["t"], {"t": f["t"], "heat": "unknown", "pan": "", "evidence": ""}))
+            notes.append(got.get(f["t"], blank_note(f["t"])))
     return notes
+
+
+def heat_periods(notes: list[dict]) -> list[dict]:
+    """Turn spot readings into settings: each reading holds until a different one.
+
+    Unknown readings (hand on the knob, flame out of view) don't end a setting. A single
+    reading that disagrees with the readings on both sides, which agree with each other, is
+    treated as camera shake and dropped.
+    """
+    known = sorted((n for n in notes if n.get("heat") in KNOWN_HEATS), key=lambda n: float(n["t"]))
+    kept = [n for i, n in enumerate(known)
+            if not (0 < i < len(known) - 1 and known[i - 1]["heat"] == known[i + 1]["heat"] != n["heat"])]
+    if not kept:
+        return []
+    last_t = max(float(n["t"]) for n in notes)
+    periods: list[dict] = []
+    for n in kept:
+        t = float(n["t"])
+        if periods and periods[-1]["heat"] == n["heat"]:
+            periods[-1]["readings"] += 1
+            continue
+        if periods:
+            periods[-1]["end"] = t
+        periods.append({"start": t, "end": None, "heat": n["heat"],
+                        "from": n.get("heat_from") or "video", "readings": 1})
+    periods[-1]["end"] = last_t
+    return periods
+
+
+class OllamaVision:
+    """A local vision model behind Ollama, answering in the same shape as Bedrock's converse()."""
+
+    def __init__(self, host: str = "http://localhost:11434", post=None):
+        self.host = host.rstrip("/")
+        self.post = post or self._post
+
+    def _post(self, url: str, payload: dict) -> dict:
+        import urllib.request
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=600) as r:
+            return json.loads(r.read())
+
+    def converse(self, modelId, messages, inferenceConfig=None):
+        text, images = [], []
+        for part in messages[0]["content"]:
+            if "text" in part:
+                text.append(part["text"])
+            elif "image" in part:
+                images.append(base64.b64encode(part["image"]["source"]["bytes"]).decode("ascii"))
+                text.append(f"(image {len(images)})")
+        payload = {"model": modelId, "stream": False,
+                   "options": {"temperature": (inferenceConfig or {}).get("temperature", 0.0)},
+                   "messages": [{"role": "user", "content": "\n".join(text), "images": images}]}
+        reply = self.post(f"{self.host}/api/chat", payload)
+        return {"output": {"message": {"content": [{"text": reply.get("message", {}).get("content", "")}]}}}
 
 
 def run(args: argparse.Namespace, client=None) -> Path:
     out_dir = Path(args.out)
-    frames = pick_frames(args.video, out_dir / "frames", args.every, args.min_sharp)
+    if getattr(args, "find_knob", False):
+        path = find_knob(args.video, out_dir, getattr(args, "at", None))
+        print(f"Open {path}, find the knob, and pass its box as --knob-box X,Y,W,H (pixels, from the grid)")
+        return path
+    knob_box = parse_box(getattr(args, "knob_box", None))
+    knob = getattr(args, "knob", None)
+    frames = pick_frames(args.video, out_dir / "frames", args.every, args.min_sharp, knob_box=knob_box)
     (out_dir / "frames.json").write_text(json.dumps(frames, indent=2), encoding="utf-8")
     print(f"Kept {len(frames)} sharp frames in {out_dir / 'frames'}")
     visual = out_dir / "visual.json"
     if args.describe:
+        provider = getattr(args, "provider", "bedrock")
+        model = args.model
         if client is None:
-            import boto3
-            client = boto3.Session(region_name=args.region).client("bedrock-runtime")
-        notes = describe(frames, out_dir, client, args.model)
-        data = {"source": "bedrock", "notes": notes}
+            if provider == "ollama":
+                client = OllamaVision(getattr(args, "ollama_host", "http://localhost:11434"))
+                model = DEFAULT_OLLAMA_VISION if model == DEFAULT_MODEL else model
+            else:
+                import boto3
+                client = boto3.Session(region_name=args.region).client("bedrock-runtime")
+        notes = describe(frames, out_dir, client, model, knob=knob)
+        data = {"source": "ollama" if provider == "ollama" else "bedrock", "notes": notes}
+        if knob:
+            data["knob"] = knob
     elif visual.exists():
         print(f"{visual} already exists; left it as it is.")
         return visual
     else:
-        data = {"source": "you", "how": "Fill heat (off, low, medium, high) and pan where you can see them. "
-                                         "Leave heat null and pan empty for moments that don't matter.",
-                "notes": [{"t": f["t"], "frame": f["file"], "heat": None, "pan": ""} for f in frames]}
+        data = {"source": "you",
+                "how": "Fill heat (off, low, medium, high) only where it changes: each value holds until the "
+                       "next one. Set heat_from to flame, knob or display. When she adds something without "
+                       "naming it, write what it looks like in adding and how in add_how (pinch, one spoon, "
+                       "poured from a bowl). Leave the rest blank.",
+                "notes": [{"t": f["t"], "frame": f["file"], **({"knob_frame": f["knob_file"]} if "knob_file" in f else {}),
+                           "heat": None, "heat_from": "", "pan": "", "adding": "", "add_how": ""} for f in frames]}
+        if knob:
+            data["knob"] = knob
     visual.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    seen = sum(1 for n in data["notes"] if n.get("heat") not in (None, "unknown"))
-    print(f"Wrote {visual} ({seen} moments with a flame level)")
+    seen = sum(1 for n in data["notes"] if n.get("heat") in KNOWN_HEATS)
+    adds = sum(1 for n in data["notes"] if n.get("adding"))
+    print(f"Wrote {visual} ({seen} heat readings, {adds} moments where something is being added)")
     return visual
 
 
+def utf8_output() -> None:
+    """Hindi text in output crashes on Windows when it is piped or logged (cp1252); write UTF-8 instead."""
+    import sys
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main(argv=None) -> None:
+    utf8_output()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("video")
     p.add_argument("--out", required=True, help="the clip's output folder, e.g. out/my_recording")
-    p.add_argument("--every", type=float, default=5.0, help="one frame per this many seconds (default 5)")
+    p.add_argument("--every", type=float, default=3.0,
+                   help="one frame per this many seconds (default 3; adding something takes a few seconds)")
     p.add_argument("--min-sharp", type=float, default=40.0, help="skip frames blurrier than this (default 40)")
-    p.add_argument("--describe", action="store_true", help="ask Bedrock to read the frames (needs AWS)")
+    p.add_argument("--describe", action="store_true", help="ask an image model to read the frames")
+    p.add_argument("--provider", choices=["bedrock", "ollama"], default="bedrock",
+                   help="bedrock (default, needs AWS) or ollama (local vision model)")
+    p.add_argument("--ollama-host", default="http://localhost:11434")
     p.add_argument("--region", default=None)
-    p.add_argument("--model", default=DEFAULT_MODEL)
+    p.add_argument("--model", default=DEFAULT_MODEL,
+                   help=f"model id (default {DEFAULT_MODEL}; with --provider ollama, {DEFAULT_OLLAMA_VISION})")
+    p.add_argument("--knob", default=None, help='how the knob works, e.g. "off = up; high = quarter turn left; low = down"')
+    p.add_argument("--knob-box", default=None, help="X,Y,W,H of the knob in video pixels (find it with --find-knob)")
+    p.add_argument("--find-knob", action="store_true", help="only write knob_finder.jpg, a frame with a pixel grid")
+    p.add_argument("--at", type=float, default=None, help="with --find-knob: the second to take the frame from")
     run(p.parse_args(argv))
 
 

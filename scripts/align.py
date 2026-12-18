@@ -5,7 +5,12 @@ Reads words.json (from transcribe_clip.py) and hands.jsonl (from hand_landmarks.
 in one output folder, finds the vague amount words ("इतना सा", "थोड़ा", "चुटकी"...),
 looks at her hands around each one, and guesses the amount.
 
-Output: aligned.json in the same folder, and with --video a cue_<n>.jpg still for each cue.
+If visual.json (from watch_stove.py) is in the folder, the moments where something is being
+added without her naming it are matched with her hands too, so the recipe can say "a yellow
+powder, about a pinch (from her hands)". Run watch_stove.py first for this.
+
+Output: aligned.json in the same folder, and with --video a cue_<n>.jpg still for each cue
+and an add_<n>.jpg still for each unnamed addition.
 
 Example:
   python scripts/align.py out/test_clip --video data/test_clip.mp4
@@ -29,6 +34,10 @@ CUE_WORDS = {
 SENTENCE_END = set("।.?!|")
 BEFORE_S, AFTER_S = 0.4, 1.2   # look at hands from just before the word to a bit after it
 SEGMENT_GAP_S = 1.2            # a pause this long starts a new step
+ADD_WINDOW_S = 1.5             # hands this far either side of a frame where something goes into the pan
+ADD_NEAR_CUE_S = 2.0           # an addition this close to a spoken amount word belongs to that cue
+ADD_MERGE_S = 4.0              # additions closer than this are one pour seen in two frames
+WORDS_BEFORE_S, WORDS_AFTER_S = 4.0, 2.0   # her words around an unnamed addition ("ye daalo")
 
 
 def norm(word: str) -> str:
@@ -70,7 +79,13 @@ def segments(words: list[dict]) -> list[dict]:
     return out
 
 
-def gesture_near(frames: list[dict], start: float, end: float, debug: bool = False) -> dict:
+def gesture_near(frames: list[dict], start: float, end: float, debug: bool = False,
+                 adding: bool = False) -> dict:
+    """The hand shape seen most around [start, end].
+
+    adding=True is for a moment something is dropped into the pan: the hand opens as it lets go,
+    so an open palm only counts if no amount-showing shape (pinch, fist...) was seen at all.
+    """
     window = [f for f in frames if start - BEFORE_S <= f["t"] <= end + AFTER_S and f["hands"]]
     if not window:
         return {"gesture": "unknown", "frames_seen": 0, "agreement": 0.0}
@@ -79,6 +94,8 @@ def gesture_near(frames: list[dict], start: float, end: float, debug: bool = Fal
         shape, feats = classify_frame(f["hands"])
         labels.append((shape, f, feats))
     known = [l for l in labels if l[0] != "unknown"] or labels
+    if adding:
+        known = [l for l in known if l[0] != "open_palm"] or known
     votes = Counter(shape for shape, _, _ in known)
     shape, count = votes.most_common(1)[0]
     mid = (start + end) / 2
@@ -105,7 +122,33 @@ def save_still(video: Path, frame_no: int, path: Path) -> bool:
     return bool(ok) and cv2.imwrite(str(path), img)
 
 
-def align(words: list[dict], frames: list[dict], debug: bool = False) -> dict:
+def silent_adds(notes: list[dict], frames: list[dict], words: list[dict], cues: list[dict],
+                debug: bool = False) -> list[dict]:
+    """Moments the camera saw something go into the pan. One next to a spoken amount word is
+    attached to that cue (seen_adding); the rest become additions she never named."""
+    adds: list[dict] = []
+    for n in sorted((n for n in notes if str(n.get("adding") or "").strip()), key=lambda n: float(n["t"])):
+        t, looks = float(n["t"]), str(n["adding"]).strip()
+        how = str(n.get("add_how") or "").strip()
+        cue = next((c for c in cues if c["start"] - ADD_NEAR_CUE_S <= t <= c["end"] + ADD_NEAR_CUE_S), None)
+        if cue is not None:
+            cue.setdefault("seen_adding", looks)
+            if how:
+                cue.setdefault("seen_how", how)
+            continue
+        if adds and t - adds[-1]["last_t"] < ADD_MERGE_S:
+            adds[-1]["last_t"] = t  # the same pour, seen again
+            continue
+        g = gesture_near(frames, t - ADD_WINDOW_S, t + ADD_WINDOW_S, debug, adding=True)
+        nearby = " ".join(w["word"] for w in words if t - WORDS_BEFORE_S <= w["start"] <= t + WORDS_AFTER_S)
+        adds.append({"t": t, "last_t": t, "looks_like": looks, "how": how, "words_nearby": nearby,
+                     **g, "amount_guess": amount_for(g["gesture"])["amount"]})
+    for a in adds:
+        a.pop("last_t")
+    return adds
+
+
+def align(words: list[dict], frames: list[dict], debug: bool = False, visual: dict | None = None) -> dict:
     for i, w in enumerate(words):
         w["_i"] = i
     cues = []
@@ -130,33 +173,51 @@ def align(words: list[dict], frames: list[dict], debug: bool = False) -> dict:
     segs = segments(words)
     for s in segs:
         s["cues"] = [n for n, c in enumerate(cues) if c["word_ids"][0] in s["word_ids"]]
+    adds = silent_adds((visual or {}).get("notes", []), frames, words, cues, debug)
     for w in words:
         w.pop("_i", None)
     with_hands = sum(1 for f in frames if f["hands"])
-    return {"segments": segs, "cues": cues,
-            "stats": {"words": len(words), "frames": len(frames), "frames_with_hands": with_hands, "cues": len(cues)}}
+    return {"segments": segs, "cues": cues, "adds": adds,
+            "stats": {"words": len(words), "frames": len(frames), "frames_with_hands": with_hands,
+                      "cues": len(cues), "unnamed_adds": len(adds)}}
 
 
 def run(args: argparse.Namespace) -> Path:
     out_dir = Path(args.out_dir)
     words, frames = load(out_dir)
-    result = align(words, frames, debug=args.debug)
+    vpath = out_dir / "visual.json"
+    visual = json.loads(vpath.read_text(encoding="utf-8")) if vpath.exists() else None
+    result = align(words, frames, debug=args.debug, visual=visual)
     if args.video:
-        for n, c in enumerate(result["cues"]):
-            if "frame" in c:
-                still = out_dir / f"cue_{n}.jpg"
-                if save_still(Path(args.video), c["frame"], still):
-                    c["still"] = still.name
+        for prefix, items in (("cue", result["cues"]), ("add", result["adds"])):
+            for n, c in enumerate(items):
+                if "frame" in c:
+                    still = out_dir / f"{prefix}_{n}.jpg"
+                    if save_still(Path(args.video), c["frame"], still):
+                        c["still"] = still.name
     (out_dir / "aligned.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"{result['stats']['cues']} amount cues in {len(result['segments'])} spoken steps -> {out_dir / 'aligned.json'}")
     for c in result["cues"]:
         extra = f"  {c.get('features')}" if args.debug else ""
         print(f"  {c['start']:7.2f}s  {c['phrase']:<14} -> {c['gesture']:<12} {c['amount_guess']}"
               f"  (agree {c['agreement']}, {c['frames_seen']} frames){extra}")
+    if result["adds"]:
+        print(f"{len(result['adds'])} things added without being named:")
+    for a in result["adds"]:
+        print(f"  {a['t']:7.2f}s  {a['looks_like']:<20} -> {a['gesture']:<12} {a['amount_guess']}")
     return out_dir
 
 
+def utf8_output() -> None:
+    """Hindi text in output crashes on Windows when it is piped or logged (cp1252); write UTF-8 instead."""
+    import sys
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main(argv=None) -> None:
+    utf8_output()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("out_dir", help="folder with words.json and hands.jsonl, e.g. out/test_clip")
     p.add_argument("--video", help="the clip, to save a still of each gesture (good for the demo)")

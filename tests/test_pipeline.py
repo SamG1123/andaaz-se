@@ -525,7 +525,8 @@ def test_watch_stove_describe_parses_and_fills_gaps(tmp_path):
         frames.append({"t": t, "file": f})
     client = FakeBedrockRuntime('Sure: [{"t": 5.0, "heat": "Medium", "pan": "ghee melting", "evidence": "blue flame"}]')
     notes = watch_stove.describe(frames, tmp_path, client, "m")
-    assert notes[0] == {"t": 5.0, "heat": "medium", "pan": "ghee melting", "evidence": "blue flame"}
+    assert notes[0] == {"t": 5.0, "heat": "medium", "heat_from": "flame", "pan": "ghee melting",
+                        "adding": "", "add_how": "", "evidence": "blue flame"}
     assert notes[1]["heat"] == "unknown"  # the model skipped this frame
     content = client.calls[0]["messages"][0]["content"]
     assert sum(1 for c in content if "image" in c) == 2
@@ -543,8 +544,8 @@ def test_recipe_uses_visual_notes_and_marks_filled_in(tmp_path):
     visual = {"source": "you", "notes": [{"t": 1.0, "heat": "low", "pan": "ghee melting"},
                                          {"t": 6.0, "heat": None, "pan": ""}]}
     prompt = make_recipe.build_prompt(aligned, visual, "Cook carrots for 10 minutes.")
-    assert "[1.0s] flame: low, pan: ghee melting" in prompt
-    assert "6.0s" not in prompt  # blank notes are left out
+    assert "from 1.0s to 6.0s: low (seen on video, 1 reading)" in prompt  # the setting holds to the end
+    assert "[1.0s] ghee melting" in prompt and "[6.0s]" not in prompt  # blank notes are left out
     assert "she did not say these" in prompt and "Cook carrots for 10 minutes." in prompt
 
     r = make_recipe.Recipe(title="Halwa", ingredients=[
@@ -594,3 +595,166 @@ def test_make_recipe_ollama_provider_builds_local_agent(monkeypatch):
     monkeypatch.setattr(strands, "Agent", lambda **kw: kw)
     agent = make_recipe.make_agent("qwen2.5:7b", None, 0.2, "ollama", "http://localhost:11434")
     assert isinstance(agent["model"], FakeOllama) and seen["model_id"] == "qwen2.5:7b"
+
+
+# ---------- flame hidden but knob visible; things added without being named ----------
+
+def test_heat_periods_carry_forward_and_ignore_shake():
+    import watch_stove
+    notes = [{"t": 0, "heat": "unknown"}, {"t": 3, "heat": "medium", "heat_from": "knob"},
+             {"t": 6, "heat": "unknown"},                      # hand on the knob: setting holds
+             {"t": 9, "heat": "medium", "heat_from": "knob"},
+             {"t": 12, "heat": "high", "heat_from": "knob"},   # one shaky misread between two mediums
+             {"t": 15, "heat": "medium", "heat_from": "knob"},
+             {"t": 18, "heat": "low", "heat_from": "knob"}, {"t": 21, "heat": None}, {"t": 24, "heat": "low"}]
+    periods = watch_stove.heat_periods(notes)
+    assert [(p["start"], p["end"], p["heat"]) for p in periods] == [(3.0, 18.0, "medium"), (18.0, 24.0, "low")]
+    assert periods[0]["from"] == "knob" and periods[0]["readings"] == 3
+    assert watch_stove.heat_periods([{"t": 1, "heat": "unknown"}]) == []
+
+
+def test_describe_sends_knob_closeups_and_reads_additions(tmp_path):
+    import watch_stove
+    (tmp_path / "frames").mkdir()
+    frames = []
+    for t in (3.0, 6.0):
+        f, k = f"frames/t_{int(t * 10):06d}.jpg", f"frames/t_{int(t * 10):06d}_knob.jpg"
+        (tmp_path / f).write_bytes(b"jpeg")
+        (tmp_path / k).write_bytes(b"knob")
+        frames.append({"t": t, "file": f, "knob_file": k})
+    client = FakeBedrockRuntime(
+        '[{"t": 3.0, "heat": "low", "heat_from": "knob", "pan": "ghee", "adding": "none", "add_how": "spoon"},'
+        ' {"t": 6.0, "heat": "unknown", "pan": "carrots", "adding": "yellow powder", "add_how": "pinch from fingers"}]')
+    notes = watch_stove.describe(frames, tmp_path, client, "m", knob="off = up; high = left; low = down")
+    assert notes[0]["heat"] == "low" and notes[0]["heat_from"] == "knob"
+    assert notes[0]["adding"] == "" and notes[0]["add_how"] == ""  # "none" means nothing was added
+    assert notes[1]["adding"] == "yellow powder" and notes[1]["add_how"] == "pinch from fingers"
+    content = client.calls[0]["messages"][0]["content"]
+    assert sum(1 for c in content if "image" in c) == 4  # a frame and a knob close-up each
+    assert "off = up; high = left; low = down" in content[0]["text"]
+    assert "knob" not in watch_stove.describe_prompt().split("Do not guess.")[1]  # no knob text unless asked
+
+
+@needs_ffmpeg
+def test_knob_box_saves_closeups_and_finder_grid(tmp_path):
+    import cv2
+    import watch_stove
+    clip = tmp_path / "clip.mp4"
+    make_cook_clip(clip, seconds=4)
+    out = tmp_path / "out"
+    finder = watch_stove.run(Namespace(video=str(clip), out=str(out), find_knob=True, at=1.0))
+    assert finder.name == "knob_finder.jpg" and cv2.imread(str(finder)).shape[:2] == (360, 640)
+    watch_stove.run(Namespace(video=str(clip), out=str(out), every=2.0, min_sharp=1.0, describe=False,
+                              region=None, model="x", knob_box="600,320,80,80", knob="off = up"))
+    data = json.loads((out / "visual.json").read_text(encoding="utf-8"))
+    assert data["knob"] == "off = up" and len(data["notes"]) == 2
+    crop = cv2.imread(str(out / data["notes"][0]["knob_frame"]))
+    assert crop.shape[1] == watch_stove.KNOB_CROP_MIN  # clipped to the picture (40 px wide), then scaled up
+    assert {"adding", "add_how", "heat_from"} <= set(data["notes"][0])
+    with pytest.raises(SystemExit):
+        watch_stove.parse_box("1,2,3")
+
+
+def test_ollama_vision_speaks_bedrock_shape():
+    import base64
+    import watch_stove
+    sent = {}
+
+    def post(url, payload):
+        sent["url"], sent["payload"] = url, payload
+        return {"message": {"content": '[{"t": 3.0, "heat": "low"}]'}}
+
+    client = watch_stove.OllamaVision("http://localhost:11434/", post=post)
+    resp = client.converse(modelId="qwen2.5vl:7b", inferenceConfig={"temperature": 0.0}, messages=[{
+        "role": "user", "content": [{"text": "look"}, {"image": {"format": "jpeg", "source": {"bytes": b"img"}}}]}])
+    msg = sent["payload"]["messages"][0]
+    assert sent["url"] == "http://localhost:11434/api/chat" and sent["payload"]["model"] == "qwen2.5vl:7b"
+    assert msg["images"] == [base64.b64encode(b"img").decode()] and "look" in msg["content"]
+    assert "low" in resp["output"]["message"]["content"][0]["text"]
+
+
+def pinch_frames(t0, t1, n=60):
+    pinch = {"handedness": "Right", "score": 0.95, "landmarks": [[0.5, 0.5, 0]] * 21,
+             "world": fake_hand(thumb_to_index=0.005)}
+    opened = {**pinch, "world": fake_hand()}
+    # pinching up to the drop, then the hand opens as it lets go
+    return [{"frame": i, "t": i / 10, "hands": [pinch] if t0 <= i / 10 < t1 else [opened] if i / 10 < t1 + 1 else []}
+            for i in range(n)]
+
+
+def test_align_unnamed_addition_reads_hand_amount():
+    words, _ = transcribe_clip.parse_transcribe_json(SAMPLE_TRANSCRIBE)  # cue "इतना सा" at 0.8-1.3 s
+    visual = {"notes": [{"t": 4.5, "adding": "yellow powder", "add_how": "pinch from fingers"},
+                        {"t": 5.5, "adding": "yellow powder"},            # the same pour, next frame
+                        {"t": 1.5, "adding": "ghee", "add_how": "spoon"},  # next to "इतना सा": joins that cue
+                        {"t": 3.0, "adding": ""}]}
+    out = align.align(words, pinch_frames(3.5, 4.6), visual=visual)
+    assert len(out["adds"]) == 1 and out["stats"]["unnamed_adds"] == 1
+    add = out["adds"][0]
+    assert add["looks_like"] == "yellow powder" and add["how"] == "pinch from fingers"
+    assert add["gesture"] == "pinch" and "pinch" in add["amount_guess"]  # the open hand after the drop doesn't win
+    assert out["cues"][0]["seen_adding"] == "ghee" and out["cues"][0]["seen_how"] == "spoon"
+    assert align.align(words, [], visual=None)["adds"] == []
+
+
+def test_recipe_prompt_has_heat_settings_adds_and_answers(tmp_path):
+    aligned = {"segments": [{"start": 0.5, "end": 2.0, "text": "अब घी डालो", "word_ids": [0], "cues": []}],
+               "cues": [], "stats": {},
+               "adds": [{"t": 135.0, "looks_like": "white powder", "how": "pinch from fingers", "gesture": "pinch",
+                         "frames_seen": 6, "words_nearby": "ये डालो", "amount_guess": "a pinch"}]}
+    visual = {"source": "bedrock", "knob": "off = up; low = down",
+              "notes": [{"t": 10, "heat": "medium", "heat_from": "knob"}, {"t": 70, "heat": "low", "heat_from": "knob"},
+                        {"t": 140, "heat": "unknown"}]}
+    notes = {"answers": [{"about": "At 2:15 she added a white powder: salt or sugar?", "answer": "namak, ek chutki"},
+                         {"about": "How long to stir?", "answer": ""}]}
+    prompt = make_recipe.build_prompt(aligned, visual, None, notes)
+    assert "from 10.0s to 70.0s: medium (read from the knob, 1 reading)" in prompt
+    assert "from 70.0s to 140.0s: low (read from the knob" in prompt and "off = up; low = down" in prompt
+    assert "[135.0s, 2:15] looks like white powder, pinch from fingers; her hand shows: pinch" in prompt
+    assert 'her words around then: "ये डालो"' in prompt
+    assert "A: namak, ek chutki" in prompt and "How long to stir?" not in prompt  # blank answers left out
+
+
+def test_recipe_writes_notes_for_open_questions_and_keeps_answers(tmp_path):
+    words, _ = transcribe_clip.parse_transcribe_json(SAMPLE_TRANSCRIBE)
+    (tmp_path / "aligned.json").write_text(json.dumps(align.align(words, []), ensure_ascii=False), encoding="utf-8")
+    (tmp_path / "notes.json").write_text(json.dumps({"answers": [
+        {"about": "How many carrots?", "answer": "1 kilo"}]}), encoding="utf-8")
+    seen = {}
+
+    class FakeAgent:
+        def __call__(self, prompt, structured_output_model=None):
+            seen["prompt"] = prompt
+            return SimpleNamespace(structured_output=structured_output_model(
+                title="Halwa",
+                ingredients=[{"name": "Carrots", "amount": "1 kg", "source": "told_later"},
+                             {"name": "Yellow powder (looks like turmeric)", "amount": "about a pinch",
+                              "source": "on_screen", "at_seconds": 135}],
+                steps=[{"instruction": "Cook on low.", "her_words": "", "source": "told_later",
+                        "heat": "low", "heat_source": "told_later"}],
+                unclear=["How many carrots?", "At 2:15 she added a yellow powder: turmeric?"]))
+
+    make_recipe.run(Namespace(out_dir=str(tmp_path), model="x", region=None, temperature=0.2), agent=FakeAgent())
+    assert "A: 1 kilo" in seen["prompt"]
+    notes = json.loads((tmp_path / "notes.json").read_text(encoding="utf-8"))
+    assert notes["answers"] == [{"about": "How many carrots?", "answer": "1 kilo"},
+                                {"about": "At 2:15 she added a yellow powder: turmeric?", "answer": ""}]
+    md = (tmp_path / "recipe.md").read_text(encoding="utf-8")
+    assert "**Carrots**: 1 kg (she told us later)" in md
+    assert "(seen on video, not said)" in md
+    assert "Cook on low. _(she told us later)_" in md and "Flame: low (she told us later)" in md
+
+
+def test_lambda_stills_include_unnamed_adds(monkeypatch):
+    monkeypatch.setenv("BUCKET", "demo-bucket")
+    monkeypatch.setattr(app, "_s3", FakeLambdaS3({
+        "results/abcdef123456/status.json": {"status": "done"},
+        "results/abcdef123456/recipe.json": {"title": "Halwa"},
+        "results/abcdef123456/aligned.json": {
+            "cues": [{"phrase": "इतना सा", "gesture": "pinch", "amount_guess": "a pinch", "start": 9.0, "still": "cue_0.jpg"}],
+            "adds": [{"looks_like": "yellow powder", "gesture": "fist", "amount_guess": "a handful", "t": 4.0,
+                      "still": "add_0.jpg"}]},
+    }))
+    hands = json.loads(call("GET", "/result/abcdef123456")["body"])["hands"]
+    assert [h["phrase"] for h in hands] == ["(not said) yellow powder", "इतना सा"]  # in time order
+    assert hands[0]["image"].endswith("add_0.jpg?signed")

@@ -86,7 +86,7 @@ def process(vid: str, args, s3, steps=None) -> None:
         steps["hands"](Namespace(video=str(video), model=args.model_path, out=str(work), stride=2,
                                  num_hands=2, min_conf=0.5, preview=False))
         status("watching the stove")
-        steps["stove"](Namespace(video=str(video), out=str(work), every=5.0, min_sharp=40.0, describe=True,
+        steps["stove"](Namespace(video=str(video), out=str(work), every=3.0, min_sharp=40.0, describe=True,
                                  region=args.region, model=args.bedrock_model))
         status("matching words and gestures")
         steps["align"](Namespace(out_dir=str(work), video=str(video), debug=False))
@@ -94,7 +94,8 @@ def process(vid: str, args, s3, steps=None) -> None:
         steps["recipe"](Namespace(out_dir=str(work), model=args.bedrock_model, region=args.region, temperature=0.2,
                                   reference=None))
 
-        for f in ["recipe.json", "recipe.md", "aligned.json", "transcript.txt", "visual.json"] + [p.name for p in work.glob("cue_*.jpg")]:
+        stills = [p.name for p in sorted(work.glob("cue_*.jpg")) + sorted(work.glob("add_*.jpg"))]
+        for f in ["recipe.json", "recipe.md", "aligned.json", "transcript.txt", "visual.json", "notes.json"] + stills:
             path = work / f
             if path.exists():
                 ctype = {".jpg": "image/jpeg", ".json": "application/json; charset=utf-8"}.get(
@@ -109,7 +110,16 @@ def process(vid: str, args, s3, steps=None) -> None:
         status("failed", error=(str(e) or type(e).__name__)[:300])
 
 
+def utf8_output() -> None:
+    """Hindi text in output crashes on Windows when it is piped or logged (cp1252); write UTF-8 instead."""
+    import sys
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main(argv=None) -> None:
+    utf8_output()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--bucket", required=True)
     p.add_argument("--region", default=None)

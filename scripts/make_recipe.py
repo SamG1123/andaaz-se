@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Day 3: a Strands agent on Amazon Bedrock turns aligned.json into a beginner recipe.
 
-Inputs in the clip's folder: aligned.json (her words + hand gestures), and if present
-visual.json (flame level and pan, from watch_stove.py). Optional --reference: a text file
+Inputs in the clip's folder: aligned.json (her words, hand gestures, and things she added
+without naming them), and if present visual.json (heat and pan, from watch_stove.py) and
+notes.json (her answers to the "Ask her about" questions). Optional --reference: a text file
 with a published recipe for the same dish, used only to fill gaps.
 
 Every step and amount says where it came from:
-  her_words  she said it            gesture   her hands showed it
-  on_screen  the camera showed it   filled_in she didn't say it; filled from the reference
-                                              or standard home-cooking practice, with the reason
+  her_words / said  she said it            gesture    her hands showed it
+  on_screen         the camera showed it   told_later she answered it afterwards (notes.json)
+  filled_in         she didn't say it; filled from the reference or standard home-cooking
+                    practice, with the reason
 
-Output: recipe.json (structured) and recipe.md (readable) in the same folder.
+Output: recipe.json (structured) and recipe.md (readable) in the same folder. notes.json is
+created with each open question and an empty answer: ask her, fill the answers, run again.
 
 Example:
   python scripts/make_recipe.py out/test_clip --region us-east-1
@@ -27,6 +30,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from gestures import AMOUNTS, amount_for
+from watch_stove import heat_periods
 
 DEFAULT_MODEL = "amazon.nova-lite-v1:0"
 DEFAULT_OLLAMA_MODEL = "qwen2.5:7b"  # local fallback; needs tool calling
@@ -39,8 +43,16 @@ Rules:
   Leave her_words empty for a step she never spoke.
 - Keep her sensory cues (colour, smell, sound, texture: "jab tak ghee alag na ho jaye") as their own field. They matter more than times.
 - For a vague amount with a hand gesture, call amount_for_gesture and use its answer, marked "about".
-- Flame level: if the camera notes show it during a step, put it in heat and set heat_source "on_screen".
-  The camera can be shaky, so trust a level only when notes near that time agree.
+- Heat: the video notes give heat settings as time ranges, read from the flame, the knob or a display.
+  Give each step the setting in force at its time, with heat_source "on_screen". Before the first reading
+  the heat is not known.
+- Things she added without naming: list each as an ingredient with source "on_screen". Name it by how it
+  looked, with your best guess after it, e.g. "yellow powder (looks like turmeric)"; the reference recipe can
+  help you guess. Never state the guess as fact. Amount: if her hand showed a gesture, call amount_for_gesture;
+  otherwise use how she added it ("one spoon"), or "not known". Put it in the step at that time, and add a
+  question to unclear naming the time, e.g. "At 2:15 she added a white powder: salt or sugar? How much?"
+- Her later answers (notes.json): use them with source "told_later" (heat_source "told_later" for heat).
+  They replace your guesses and fills for the same thing. Do not ask again what she already answered.
 - Gaps: when a beginner could not go on without a missing detail (an amount, a time, a heat level, a step she
   skipped), fill it from the reference recipe if one is given, otherwise from standard home practice for this dish.
   Mark it source "filled_in" and say in filled_note what you added and where from. Keep fills small and few.
@@ -51,8 +63,9 @@ Rules:
 class Ingredient(BaseModel):
     name: str = Field(description="ingredient in English, Hindi name in brackets if she said it")
     amount: str = Field(description="amount as she said it, or the gesture-based estimate starting with 'about'")
-    source: Literal["said", "gesture", "filled_in", "unknown"] = Field(
-        description="'said' if she said it, 'gesture' if from her hands, 'filled_in' if you filled it, 'unknown'")
+    source: Literal["said", "gesture", "on_screen", "told_later", "filled_in", "unknown"] = Field(
+        description="'said' if she said it, 'gesture' if from her hands, 'on_screen' if only seen on video, "
+                    "'told_later' if from her later answers, 'filled_in' if you filled it, 'unknown'")
     filled_note: str | None = Field(default=None, description="for filled_in: what you added and where from")
     at_seconds: float | None = Field(default=None, description="when in the video she mentions it")
 
@@ -62,8 +75,8 @@ class Step(BaseModel):
     her_words: str = Field(description="her exact Hindi words for this step")
     cue: str | None = Field(default=None, description="what to look, smell or listen for before moving on")
     heat: Literal["off", "low", "medium", "high"] | None = Field(default=None, description="flame level for this step")
-    heat_source: Literal["said", "on_screen", "filled_in"] | None = None
-    source: Literal["her_words", "on_screen", "filled_in"] = Field(
+    heat_source: Literal["said", "on_screen", "told_later", "filled_in"] | None = None
+    source: Literal["her_words", "on_screen", "told_later", "filled_in"] = Field(
         default="her_words", description="where the step itself comes from")
     filled_note: str | None = Field(default=None, description="for anything filled_in: what and where from")
     at_seconds: float | None = None
@@ -90,30 +103,74 @@ def amount_for_gesture(gesture: str, ingredient: str = "") -> str:
     return f"{a['amount']}{note} (from her hand: {gesture}{', ' + a['hindi'] if a['hindi'] else ''})"
 
 
+def mmss(x: float) -> str:
+    return f"{int(x // 60)}:{int(x % 60):02d}"
+
+
 def visual_lines(visual: dict | None) -> list[str]:
     if not visual:
         return []
-    notes = [n for n in visual.get("notes", []) if n.get("heat") not in (None, "", "unknown") or n.get("pan")]
-    if not notes:
+    notes = visual.get("notes", [])
+    periods = heat_periods(notes)
+    pans = [n for n in notes if n.get("pan")]
+    if not periods and not pans:
         return []
-    who = "an image model" if visual.get("source") == "bedrock" else "the person who filmed it"
+    who = "an image model" if visual.get("source") in ("bedrock", "ollama") else "the person who filmed it"
     out = ["", f"What the camera shows (noted by {who}; she did not say these):"]
-    for n in notes:
-        heat = n.get("heat") if n.get("heat") not in (None, "") else "unknown"
-        pan = f", pan: {n['pan']}" if n.get("pan") else ""
-        out.append(f"[{float(n['t']):.1f}s] flame: {heat}{pan}")
+    if periods:
+        out.append("Heat settings (each holds until the next):")
+        for p in periods:
+            src = {"knob": "read from the knob", "flame": "seen in the flame",
+                   "display": "read from the display"}.get(p["from"], "seen on video")
+            out.append(f"  from {p['start']:.1f}s to {p['end']:.1f}s: {p['heat']} ({src}, {p['readings']} reading{'s' if p['readings'] != 1 else ''})")
+        if visual.get("knob"):
+            out.append(f"  (knob described by the person who filmed it as: {visual['knob']})")
+    if pans:
+        out.append("The pan:")
+        out += [f"  [{float(n['t']):.1f}s] {n['pan']}" for n in pans]
     return out
 
 
-def build_prompt(aligned: dict, visual: dict | None = None, reference: str | None = None) -> str:
+def add_lines(aligned: dict) -> list[str]:
+    adds = aligned.get("adds") or []
+    if not adds:
+        return []
+    out = ["", "Things she added without naming them (seen on video):"]
+    for a in adds:
+        how = f", {a['how']}" if a.get("how") else ""
+        hand = (f"; her hand shows: {a['gesture']} (seen in {a['frames_seen']} frames)"
+                if a.get("gesture") not in (None, "unknown") else "; her hand shape was not clear")
+        said = f'; her words around then: "{a["words_nearby"]}"' if a.get("words_nearby") else ""
+        out.append(f"[{a['t']:.1f}s, {mmss(a['t'])}] looks like {a['looks_like']}{how}{hand}{said}")
+    return out
+
+
+def answered(notes: dict | None) -> list[dict]:
+    return [a for a in (notes or {}).get("answers", []) if str(a.get("answer") or "").strip()]
+
+
+def notes_lines(notes: dict | None) -> list[str]:
+    got = answered(notes)
+    if not got:
+        return []
+    out = ["", "Her answers when asked later (use as source told_later):"]
+    out += [f"- Q: {a.get('about', '')}  A: {a['answer']}" for a in got]
+    return out
+
+
+def build_prompt(aligned: dict, visual: dict | None = None, reference: str | None = None,
+                 notes: dict | None = None) -> str:
     lines = ["Her words, in order (seconds from the start):"]
     for s in aligned["segments"]:
         lines.append(f"[{s['start']:.1f}s] {s['text']}")
         for n in s.get("cues", []):
             c = aligned["cues"][n]
+            seen = f"; the camera sees her add: {c['seen_adding']}" if c.get("seen_adding") else ""
             lines.append(f"    -> at {c['start']:.1f}s she says '{c['phrase']}' and her hand shows: {c['gesture']} "
-                         f"(seen in {c['frames_seen']} frames, agreement {c['agreement']})")
+                         f"(seen in {c['frames_seen']} frames, agreement {c['agreement']}){seen}")
+    lines += add_lines(aligned)
     lines += visual_lines(visual)
+    lines += notes_lines(notes)
     if reference:
         lines += ["", "Reference recipe for the same dish (use only to fill gaps, never instead of her words):",
                   reference.strip()[:6000]]
@@ -144,17 +201,20 @@ def to_markdown(r: Recipe) -> str:
         return f" _({int(x // 60)}:{int(x % 60):02d})_" if x is not None else ""
     out = [f"# {r.title}" + (f" ({r.title_hindi})" if r.title_hindi else ""), "", "## Ingredients", ""]
     for i in r.ingredients:
-        mark = {"gesture": " (from her hands)", "filled_in": " (filled in, not from her)"}.get(i.source, "")
+        mark = {"gesture": " (from her hands)", "on_screen": " (seen on video, not said)",
+                "told_later": " (she told us later)", "filled_in": " (filled in, not from her)"}.get(i.source, "")
         note = f": {i.filled_note}" if i.source == "filled_in" and i.filled_note else ""
         out.append(f"- **{i.name}**: {i.amount}{mark}{note}{ts(i.at_seconds)}")
     out += ["", "## Steps", ""]
     for n, s in enumerate(r.steps, 1):
-        tag = {"on_screen": " _(seen on video)_", "filled_in": " _(filled in, not from her)_"}.get(s.source, "")
+        tag = {"on_screen": " _(seen on video)_", "told_later": " _(she told us later)_",
+               "filled_in": " _(filled in, not from her)_"}.get(s.source, "")
         out.append(f"{n}. {s.instruction}{tag}{ts(s.at_seconds)}")
         if s.her_words:
             out.append(f"    - She says: \"{s.her_words}\"")
         if s.heat:
-            where = {"on_screen": "seen on video", "filled_in": "filled in", "said": "she said"}.get(s.heat_source or "", "")
+            where = {"on_screen": "seen on video", "filled_in": "filled in", "said": "she said",
+                     "told_later": "she told us later"}.get(s.heat_source or "", "")
             out.append(f"    - Flame: {s.heat}" + (f" ({where})" if where else ""))
         if s.cue:
             out.append(f"    - Watch for: {s.cue}")
@@ -167,6 +227,19 @@ def to_markdown(r: Recipe) -> str:
     return "\n".join(out) + "\n"
 
 
+def update_notes(path: Path, unclear: list[str]) -> int:
+    """Add each new open question to notes.json with an empty answer; keep everything already there."""
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {
+        "how": "Ask her these, write her answer (in any language) in 'answer', and run make_recipe.py again. "
+               "Leave an answer empty if she isn't sure.",
+        "answers": []}
+    have = {str(a.get("about", "")).strip() for a in data.get("answers", [])}
+    new = [q for q in unclear if q.strip() and q.strip() not in have]
+    data.setdefault("answers", []).extend({"about": q, "answer": ""} for q in new)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return len(new)
+
+
 def run(args: argparse.Namespace, agent=None) -> Path:
     out_dir = Path(args.out_dir)
     aligned = json.loads((out_dir / "aligned.json").read_text(encoding="utf-8"))
@@ -174,7 +247,9 @@ def run(args: argparse.Namespace, agent=None) -> Path:
     visual = json.loads(vpath.read_text(encoding="utf-8")) if vpath.exists() else None
     ref = getattr(args, "reference", None)
     reference = Path(ref).read_text(encoding="utf-8") if ref else None
-    prompt = build_prompt(aligned, visual, reference)
+    npath = out_dir / "notes.json"
+    notes = json.loads(npath.read_text(encoding="utf-8")) if npath.exists() else None
+    prompt = build_prompt(aligned, visual, reference, notes)
     (out_dir / "recipe_prompt.txt").write_text(prompt, encoding="utf-8")
     provider = getattr(args, "provider", "bedrock")
     model_id = args.model
@@ -187,10 +262,21 @@ def run(args: argparse.Namespace, agent=None) -> Path:
     (out_dir / "recipe.json").write_text(recipe.model_dump_json(indent=2), encoding="utf-8")
     (out_dir / "recipe.md").write_text(to_markdown(recipe), encoding="utf-8")
     print(f"Recipe: {recipe.title} - {len(recipe.ingredients)} ingredients, {len(recipe.steps)} steps -> {out_dir / 'recipe.md'}")
+    if update_notes(npath, recipe.unclear):
+        print(f"Open questions for her are in {npath}: fill in her answers and run again.")
     return out_dir
 
 
+def utf8_output() -> None:
+    """Hindi text in output crashes on Windows when it is piped or logged (cp1252); write UTF-8 instead."""
+    import sys
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main(argv=None) -> None:
+    utf8_output()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("out_dir", help="folder with aligned.json")
     p.add_argument("--model", default=DEFAULT_MODEL, help=f"Bedrock model id (default {DEFAULT_MODEL})")
