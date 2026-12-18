@@ -48,6 +48,7 @@ KNOWN_HEATS = {"off", "low", "medium", "high"}
 HEAT_FROM = ["flame", "knob", "display", "none"]
 DEFAULT_MODEL = "amazon.nova-lite-v1:0"
 DEFAULT_OLLAMA_VISION = "qwen2.5vl:7b"
+SHAKE_WINDOW_S = 10.0  # a lone odd reading this close to agreeing neighbours is camera shake
 KNOB_CROP_MIN = 256  # knob close-ups are scaled up to at least this many pixels wide
 KNOB_CROP_MAX = 512  # ...and down to at most this, to keep requests small
 TRACK_WIDTH = 960    # frames are matched at this width: fast, and still sharp enough
@@ -329,12 +330,21 @@ def heat_periods(notes: list[dict]) -> list[dict]:
     """Turn spot readings into settings: each reading holds until a different one.
 
     Unknown readings (hand on the knob, flame out of view) don't end a setting. A single
-    reading that disagrees with the readings on both sides, which agree with each other, is
-    treated as camera shake and dropped.
+    reading that disagrees with the readings on both sides, which agree with each other and are
+    within SHAKE_WINDOW_S of it, is treated as camera shake and dropped. Readings further apart,
+    like hand-filled change points, are always kept: a minute of OFF between two mediums is real.
     """
     known = sorted((n for n in notes if n.get("heat") in KNOWN_HEATS), key=lambda n: float(n["t"]))
-    kept = [n for i, n in enumerate(known)
-            if not (0 < i < len(known) - 1 and known[i - 1]["heat"] == known[i + 1]["heat"] != n["heat"])]
+
+    def shake(i: int) -> bool:
+        if not 0 < i < len(known) - 1:
+            return False
+        before, n, after = known[i - 1], known[i], known[i + 1]
+        return (before["heat"] == after["heat"] != n["heat"]
+                and float(n["t"]) - float(before["t"]) <= SHAKE_WINDOW_S
+                and float(after["t"]) - float(n["t"]) <= SHAKE_WINDOW_S)
+
+    kept = [n for i, n in enumerate(known) if not shake(i)]
     if not kept:
         return []
     last_t = max(float(n["t"]) for n in notes)

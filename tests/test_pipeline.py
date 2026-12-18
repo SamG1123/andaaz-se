@@ -614,6 +614,10 @@ def test_heat_periods_carry_forward_and_ignore_shake():
     assert [(p["start"], p["end"], p["heat"]) for p in periods] == [(3.0, 18.0, "medium"), (18.0, 24.0, "low")]
     assert periods[0]["from"] == "knob" and periods[0]["readings"] == 3
     assert watch_stove.heat_periods([{"t": 1, "heat": "unknown"}]) == []
+    # change points filled by hand, a minute apart: the OFF in between is real, not shake
+    sparse = [{"t": 74, "heat": "medium"}, {"t": 452, "heat": "off"}, {"t": 494, "heat": "medium"},
+              {"t": 638, "heat": "low"}]
+    assert [p["heat"] for p in watch_stove.heat_periods(sparse)] == ["medium", "off", "medium", "low"]
 
 
 def test_describe_sends_knob_closeups_and_reads_additions(tmp_path):
