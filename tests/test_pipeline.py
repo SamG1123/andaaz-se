@@ -563,14 +563,16 @@ def test_recipe_uses_visual_notes_and_marks_filled_in(tmp_path):
 
 # --- local fallback (AWS unavailable) ---
 
-def test_transcribe_local_writes_same_files(tmp_path):
+def test_transcribe_local_writes_same_files(tmp_path, monkeypatch):
     import types
     import transcribe_local
+    monkeypatch.setattr(transcribe_local, "load_audio", lambda path: "samples")
     W = lambda w, s, e, p: types.SimpleNamespace(word=w, start=s, end=e, probability=p)
     segs = [types.SimpleNamespace(text=" घी डालो", words=[W(" घी", 0.5, 0.8, 0.9), W(" डालो", 0.8, 1.2, 0.8)]),
             types.SimpleNamespace(text=" इतना सा नमक", words=[W(" इतना", 2.0, 2.3, 0.7), W(" सा", 2.3, 2.4, 0.7), W(" नमक", 2.4, 2.9, 0.9)])]
     class FakeModel:
-        def transcribe(self, path, **kw):
+        def transcribe(self, audio, **kw):
+            assert audio == "samples"  # decoded by ffmpeg first, not by faster-whisper's PyAV
             assert kw["language"] == "hi" and kw["word_timestamps"]
             return iter(segs), None
     args = Namespace(video=str(tmp_path / "clip.mp4"), out=str(tmp_path / "o"), model="medium")
@@ -758,3 +760,38 @@ def test_lambda_stills_include_unnamed_adds(monkeypatch):
     hands = json.loads(call("GET", "/result/abcdef123456")["body"])["hands"]
     assert [h["phrase"] for h in hands] == ["(not said) yellow powder", "इतना सा"]  # in time order
     assert hands[0]["image"].endswith("add_0.jpg?signed")
+
+
+@needs_ffmpeg
+def test_transcribe_local_decodes_audio_with_ffmpeg(tmp_path):
+    import numpy as np
+    import transcribe_local
+    clip = make_clip(tmp_path / "clip.mp4", seconds=2)
+    audio = transcribe_local.load_audio(clip)
+    assert audio.dtype == np.float32 and abs(len(audio) - 2 * 16000) < 1600
+    assert 0.05 < float(np.abs(audio).max()) <= 1.0  # the 440 Hz tone is there, scaled to -1..1
+
+
+def test_knob_tracker_follows_a_moving_camera():
+    """The marked box is found again after the camera moves closer and to the side."""
+    import cv2
+    import numpy as np
+    import watch_stove
+    rng = np.random.default_rng(0)
+    background = (rng.random((720, 1280, 3)) * 60 + 90).astype(np.uint8)  # textured counter
+    patch = np.full((120, 160, 3), 200, np.uint8)
+    cv2.circle(patch, (50, 70), 35, (20, 20, 20), -1)                    # the knob
+    cv2.rectangle(patch, (30, 62), (85, 78), (230, 230, 230), -1)         # its bar
+    cv2.rectangle(patch, (100, 20), (150, 60), (40, 170, 220), -1)        # a label beside it
+    ref = background.copy()
+    ref[300:420, 500:660] = patch
+    tracker = watch_stove.KnobTracker(ref, (500, 300, 160, 120))
+    moved = np.roll(background, (37, -55), axis=(0, 1)).copy()
+    big = cv2.resize(patch, None, fx=1.3, fy=1.3)                         # camera closer
+    moved[150:150 + big.shape[0], 820:820 + big.shape[1]] = big
+    (x, y, w, h), score = tracker.find(moved)
+    cx, cy = x + w / 2, y + h / 2
+    assert abs(cx - (820 + big.shape[1] / 2)) < 25 and abs(cy - (150 + big.shape[0] / 2)) < 25
+    assert 1.1 < w / (160 * (1 + 2 * watch_stove.TRACK_PAD)) < 1.5 and score > 0.5
+    crop = watch_stove.crop_box(moved, (x, y, w, h))
+    assert watch_stove.KNOB_CROP_MIN <= crop.shape[1] <= watch_stove.KNOB_CROP_MAX

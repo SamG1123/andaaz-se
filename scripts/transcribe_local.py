@@ -17,7 +17,25 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
+import subprocess
 from pathlib import Path
+
+SAMPLE_RATE = 16000  # what Whisper models expect
+
+
+def load_audio(path: Path):
+    """The clip's sound as 16 kHz mono float samples, decoded by ffmpeg.
+
+    faster-whisper can decode files itself through PyAV, but some PyAV releases break it
+    (open() got an unexpected keyword argument 'metadata_errors'); ffmpeg is needed anyway.
+    """
+    import numpy as np
+    if shutil.which("ffmpeg") is None:
+        return str(path)  # let faster-whisper try on its own
+    raw = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(path), "-vn", "-ac", "1",
+                          "-ar", str(SAMPLE_RATE), "-f", "s16le", "-"], capture_output=True, check=True).stdout
+    return np.frombuffer(raw, np.int16).astype(np.float32) / 32768.0
 
 
 def to_words(segments) -> tuple[list[dict], str]:
@@ -43,7 +61,7 @@ def run(args: argparse.Namespace, model=None) -> Path:
     if model is None:
         from faster_whisper import WhisperModel
         model = WhisperModel(args.model, device="cpu", compute_type="int8")
-    segments, _info = model.transcribe(str(video), language="hi", word_timestamps=True,
+    segments, _info = model.transcribe(load_audio(video), language="hi", word_timestamps=True,
                                        vad_filter=True, beam_size=5)
     words, text = to_words(segments)
     (out_dir / "words.json").write_text(json.dumps(words, ensure_ascii=False, indent=2), encoding="utf-8")

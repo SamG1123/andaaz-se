@@ -14,11 +14,15 @@ Step 2, one of:
                Fill only the moments that matter; leave the rest blank.
 
 Flame hidden, knob visible? Tell it how your knob works and where it is:
-  1. python scripts/watch_stove.py VIDEO --out OUT --find-knob
-     writes OUT/knob_finder.jpg, a frame with a pixel grid, to read the knob's box from.
-  2. add  --knob-box X,Y,W,H  (pixels in the video, a little larger than the knob) and
-          --knob "front-right knob; off = pointing up; high = quarter turn left; low = pointing down"
+  1. python scripts/watch_stove.py VIDEO --out OUT --find-knob --at 300
+     writes OUT/knob_finder.jpg, the frame at 300 s with a pixel grid, to read the knob's box from.
+  2. add  --knob-box X,Y,W,H  (pixels in the video) and
+          --knob "the knob left of the yellow label; off = bar upright; high = bar flat; low = bar upright again"
      Each frame then goes to the model with a close-up of the knob and your description.
+  Hand-held camera? Add --knob-at 300 (the second the box was read at). The box is then
+  found again in every frame by matching what it showed at that moment, so it follows the
+  stove as the camera moves. Box the knob together with something distinctive next to it
+  (a label, the other knob's edge), so it isn't confused with the stove's other knob.
 
 Heat is a setting: she turns the knob and leaves it. make_recipe.py carries each reading
 forward until the next one, so you only need to note the moments she changes it.
@@ -45,6 +49,11 @@ HEAT_FROM = ["flame", "knob", "display", "none"]
 DEFAULT_MODEL = "amazon.nova-lite-v1:0"
 DEFAULT_OLLAMA_VISION = "qwen2.5vl:7b"
 KNOB_CROP_MIN = 256  # knob close-ups are scaled up to at least this many pixels wide
+KNOB_CROP_MAX = 512  # ...and down to at most this, to keep requests small
+TRACK_WIDTH = 960    # frames are matched at this width: fast, and still sharp enough
+TRACK_SCALES = [0.55, 0.65, 0.75, 0.87, 1.0, 1.15, 1.32, 1.52, 1.75]  # the camera moves closer or further
+TRACK_ANGLES = [-12, 0, 12]  # and tilts
+TRACK_PAD = 0.15     # extra margin around a matched box, so a slightly-off match still holds the knob
 
 DESCRIBE_PROMPT = """These are frames from a home cooking video, each labelled with its time in seconds.
 For each frame, look at the stove, the pan and her hands. Answer with a JSON array only, one object per frame:
@@ -61,6 +70,8 @@ KNOB_PROMPT = """
 The flame may be hidden, but the stove knob is visible. The person who filmed it says the knob works like this:
 {knob}
 After each frame comes a close-up of that knob. Read its position against this description and set heat_from "knob".
+The camera may move, and the close-up is then found automatically: if it shows something other than that knob
+(a pan, tiles, the other knob), judge the knob from the full frame if you can, else use "unknown".
 If the close-up is blurred or a hand is on the knob, use "unknown"."""
 
 
@@ -97,14 +108,79 @@ def crop_box(frame, box):
     if x1 <= x0 or y1 <= y0:
         return None
     crop = frame[y0:y1, x0:x1]
-    if crop.shape[1] < KNOB_CROP_MIN:
-        scale = KNOB_CROP_MIN / crop.shape[1]
-        crop = cv2.resize(crop, (KNOB_CROP_MIN, int(round(crop.shape[0] * scale))), interpolation=cv2.INTER_CUBIC)
+    if crop.shape[1] < KNOB_CROP_MIN or crop.shape[1] > KNOB_CROP_MAX:
+        target = KNOB_CROP_MIN if crop.shape[1] < KNOB_CROP_MIN else KNOB_CROP_MAX
+        scale = target / crop.shape[1]
+        crop = cv2.resize(crop, (target, max(1, int(round(crop.shape[0] * scale)))), interpolation=cv2.INTER_AREA
+                          if scale < 1 else cv2.INTER_CUBIC)
     return crop
 
 
+def frame_at(video: str, seconds: float):
+    import cv2
+    cap = cv2.VideoCapture(video)
+    if not cap.isOpened():
+        raise RuntimeError(f"Can't open {video}")
+    cap.set(cv2.CAP_PROP_POS_MSEC, seconds * 1000)
+    ok, img = cap.read()
+    cap.release()
+    if not ok:
+        raise RuntimeError(f"Couldn't read the frame at {seconds}s of {video}")
+    return img
+
+
+class KnobTracker:
+    """Find the box marked at one moment in other frames of a hand-held video.
+
+    Multi-scale, slightly rotated template matching on grey frames. The match score can't
+    tell a right match from a wrong one reliably, so every match is kept: the image model
+    is told the close-up was found automatically and may show something else.
+    """
+
+    def __init__(self, reference_frame, box):
+        import cv2
+        x, y, w, h = box
+        self.f = TRACK_WIDTH / reference_frame.shape[1]
+        crop = reference_frame[max(0, y):y + h, max(0, x):x + w]
+        if crop.size == 0:
+            raise SystemExit("--knob-box is outside the frame")
+        small = cv2.resize(crop, None, fx=self.f, fy=self.f, interpolation=cv2.INTER_AREA)
+        self.template = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        self.box_w, self.box_h = crop.shape[1], crop.shape[0]
+
+    @staticmethod
+    def _rotate(img, angle):
+        import cv2
+        if angle == 0:
+            return img
+        h, w = img.shape
+        m = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1.0)
+        return cv2.warpAffine(img, m, (w, h), borderMode=cv2.BORDER_REPLICATE)
+
+    def find(self, frame) -> tuple[tuple[int, int, int, int], float]:
+        """(x, y, w, h) in the frame's own pixels, padded, and the match score (0..1)."""
+        import cv2
+        f = TRACK_WIDTH / frame.shape[1]
+        grey = cv2.cvtColor(cv2.resize(frame, None, fx=f, fy=f, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+        best = (-2.0, (0, 0), 1.0)
+        for s in TRACK_SCALES:
+            t = cv2.resize(self.template, None, fx=s * f / self.f, fy=s * f / self.f)
+            if t.shape[0] < 8 or t.shape[1] < 8 or t.shape[0] >= grey.shape[0] or t.shape[1] >= grey.shape[1]:
+                continue
+            for a in TRACK_ANGLES:
+                result = cv2.matchTemplate(grey, self._rotate(t, a), cv2.TM_CCOEFF_NORMED)
+                _, score, _, loc = cv2.minMaxLoc(result)
+                if score > best[0]:
+                    best = (score, loc, s)
+        score, (lx, ly), s = best
+        w, h = self.box_w * s, self.box_h * s
+        x, y = lx / f, ly / f
+        return (int(x - w * TRACK_PAD), int(y - h * TRACK_PAD),
+                int(w * (1 + 2 * TRACK_PAD)), int(h * (1 + 2 * TRACK_PAD))), round(float(score), 3)
+
+
 def pick_frames(video: str, frames_dir: Path, every: float, min_sharp: float, width: int = 768,
-                knob_box=None) -> list[dict]:
+                knob_box=None, tracker: KnobTracker | None = None) -> list[dict]:
     """The sharpest frame in each window of `every` seconds, skipping windows where all are blurred.
     With knob_box, also saves a close-up of the knob from the full-size frame."""
     import cv2
@@ -121,7 +197,10 @@ def pick_frames(video: str, frames_dir: Path, every: float, min_sharp: float, wi
             stem = f"t_{int(round(t * 10)):06d}"  # tenths of a second, so short --every values never collide
             entry = {"t": round(t, 1), "file": f"frames/{stem}.jpg", "sharpness": round(score, 1)}
             if knob_box:
-                crop = crop_box(frame, knob_box)
+                box = knob_box
+                if tracker is not None:  # the camera moves: find the knob again in this frame
+                    box, entry["knob_match"] = tracker.find(frame)
+                crop = crop_box(frame, box)
                 if crop is not None:
                     cv2.imwrite(str(frames_dir / f"{stem}_knob.jpg"), crop, [cv2.IMWRITE_JPEG_QUALITY, 90])
                     entry["knob_file"] = f"frames/{stem}_knob.jpg"
@@ -155,17 +234,15 @@ def pick_frames(video: str, frames_dir: Path, every: float, min_sharp: float, wi
 def find_knob(video: str, out_dir: Path, at: float | None = None) -> Path:
     """Save one full-size frame with a labelled pixel grid, to read the knob's X,Y,W,H from."""
     import cv2
-    cap = cv2.VideoCapture(video)
-    if not cap.isOpened():
-        raise RuntimeError(f"Can't open {video}")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-    frame_no = int(at * fps) if at is not None else total // 2
-    cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, frame_no))
-    ok, img = cap.read()
-    cap.release()
-    if not ok:
-        raise RuntimeError(f"Couldn't read a frame from {video}")
+    if at is None:  # the middle of the video
+        cap = cv2.VideoCapture(video)
+        if not cap.isOpened():
+            raise RuntimeError(f"Can't open {video}")
+        at = (cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0) / (cap.get(cv2.CAP_PROP_FPS) or 30.0) / 2
+        cap.release()
+    img = frame_at(video, at)  # the same seek --knob-at uses, so the box matches this frame
+    cv2.putText(img, f"--at {at:g}", (img.shape[1] - 200, img.shape[0] - 16), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
+                (0, 255, 255), 2)
     h, w = img.shape[:2]
     for x in range(0, w, 50):
         cv2.line(img, (x, 0), (x, h), (0, 255, 255) if x % 100 == 0 else (0, 140, 140), 1)
@@ -312,7 +389,13 @@ def run(args: argparse.Namespace, client=None) -> Path:
         return path
     knob_box = parse_box(getattr(args, "knob_box", None))
     knob = getattr(args, "knob", None)
-    frames = pick_frames(args.video, out_dir / "frames", args.every, args.min_sharp, knob_box=knob_box)
+    knob_at = getattr(args, "knob_at", None)
+    tracker = None
+    if knob_box and knob_at is not None:
+        tracker = KnobTracker(frame_at(args.video, knob_at), knob_box)
+        print(f"Following the knob box from {knob_at}s through the video")
+    frames = pick_frames(args.video, out_dir / "frames", args.every, args.min_sharp, knob_box=knob_box,
+                         tracker=tracker)
     (out_dir / "frames.json").write_text(json.dumps(frames, indent=2), encoding="utf-8")
     print(f"Kept {len(frames)} sharp frames in {out_dir / 'frames'}")
     visual = out_dir / "visual.json"
@@ -375,6 +458,8 @@ def main(argv=None) -> None:
                    help=f"model id (default {DEFAULT_MODEL}; with --provider ollama, {DEFAULT_OLLAMA_VISION})")
     p.add_argument("--knob", default=None, help='how the knob works, e.g. "off = up; high = quarter turn left; low = down"')
     p.add_argument("--knob-box", default=None, help="X,Y,W,H of the knob in video pixels (find it with --find-knob)")
+    p.add_argument("--knob-at", type=float, default=None,
+                   help="hand-held camera: the second --knob-box was read at; the box is then followed through the video")
     p.add_argument("--find-knob", action="store_true", help="only write knob_finder.jpg, a frame with a pixel grid")
     p.add_argument("--at", type=float, default=None, help="with --find-knob: the second to take the frame from")
     run(p.parse_args(argv))
