@@ -1,0 +1,15 @@
+# If the AWS review hasn't finished by Saturday midday (Dec 19, 12:00 IST)
+
+Run the same pipeline on your laptop. Nothing else changes: align.py, watch_stove.py (hand notes) and the page labels are the same.
+
+| AWS part | Laptop fallback | Command |
+|---|---|---|
+| Amazon Transcribe | faster-whisper, Hindi | `py -3.12 -m pip install faster-whisper` then `python scripts/transcribe_local.py data/my_clip_steady.mp4 --out out/my_clip` |
+| Bedrock (recipe agent) | Strands Agents with Ollama | Install Ollama for Windows, run `ollama pull qwen2.5:7b`, `py -3.12 -m pip install ollama`, then `python scripts/make_recipe.py out/my_clip --provider ollama --reference reference_recipe.txt` |
+| Bedrock (flame reading) | Your own notes | Fill visual.json by hand (guide 2.5) |
+| S3 + Lambda page | Open recipe.md | Show recipe.md or the page in the demo |
+
+Notes:
+- The first faster-whisper run downloads the "medium" model, about 1.5 GB. qwen2.5:7b is about 4.7 GB and wants roughly 8 GB of free RAM. If the laptop struggles, use `--model small` for whisper and `qwen2.5:3b` for Ollama, and expect weaker Hindi.
+- WeMakeDevs' Dec 18 mail says you can "try a cloud service or run an AWS open-source tool locally". Strands Agents is AWS's open-source agent SDK, so the fallback still uses AWS. I couldn't read the hackathon page's full rules, so check them once before you submit.
+- If the review clears later, rerun with the defaults (no `--provider`, transcribe_clip.py) and swap the demo's [B] lines for [A].

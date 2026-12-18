@@ -1,0 +1,122 @@
+# Andaaz Se
+
+Turn an elder's spoken Hindi cooking steps, and the amounts she shows with her hands ("itna sa"), into a recipe a beginner can follow. Built for WeMakeDevs Winter Hacks on AWS.
+
+## Day 1: words and hands, each with timestamps
+
+| Script | What it does | Output |
+|---|---|---|
+| `scripts/transcribe_clip.py` | Pulls the audio out of the clip, uploads it to S3, runs Amazon Transcribe in Hindi (`hi-IN`), downloads the result | `out/<clip>/words.json`, `transcript.txt`, `transcribe_raw.json` |
+| `scripts/hand_landmarks.py` | Runs MediaPipe Hand Landmarker on every frame (or every Nth) | `out/<clip>/hands.jsonl`, `hands_summary.json`, optional `hands_preview.mp4` |
+
+Both write into the same `out/<clip name>/` folder (a `_steady` suffix from `prep_video.py` is dropped, so the steadied and original clip share one folder), and both use seconds from the start of the clip, so day 2 can line up a word like "इतना" with the hand shape on screen at that moment.
+
+## Setup (once)
+
+Needs Python 3.10+ and ffmpeg.
+
+```bash
+cd andaaz-se
+python -m venv .venv
+# Windows: .venv\Scripts\activate    Mac/Linux: source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+On a bare Linux box MediaPipe also needs `sudo apt install libegl1 libgles2`. Windows and Mac need nothing extra.
+
+The hand model (`models/hand_landmarker.task`, about 8 MB) downloads by itself on the first run, from the address in Google's MediaPipe docs (storage.googleapis.com/mediapipe-models).
+
+### AWS
+
+1. Install the AWS CLI and run `aws configure` with an access key for your account. Use region `us-east-1`: the Bedrock model used on day 3 (Amazon Nova Lite) runs there directly, and Transcribe supports Hindi there.
+2. Make a bucket (names are global, so add something unique):
+   ```bash
+   aws s3 mb s3://andaaz-se-<yourname> --region us-east-1
+   ```
+3. The user behind your access key needs at least this policy (swap in your bucket name):
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {"Effect": "Allow", "Action": ["s3:ListBucket"],
+        "Resource": "arn:aws:s3:::andaaz-se-<yourname>"},
+       {"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"],
+        "Resource": "arn:aws:s3:::andaaz-se-<yourname>/*"},
+       {"Effect": "Allow", "Action": ["transcribe:StartTranscriptionJob", "transcribe:GetTranscriptionJob"],
+        "Resource": "*"},
+       {"Effect": "Allow", "Action": ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"],
+        "Resource": "arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-lite-v1:0"}
+     ]
+   }
+   ```
+
+4. The upload page sends the video from the browser straight to S3, so the bucket needs a CORS rule. Save this as `cors.json`:
+   ```json
+   {"CORSRules": [{"AllowedOrigins": ["*"], "AllowedMethods": ["POST"], "AllowedHeaders": ["*"]}]}
+   ```
+   and run `aws s3api put-bucket-cors --bucket andaaz-se-<yourname> --cors-configuration file://cors.json`. Once you know the Lambda function URL, you can put it in `AllowedOrigins` in place of `*`.
+
+Transcribe bills by audio minute; a few short test clips cost very little, and new accounts get some free minutes.
+
+## Run
+
+```bash
+# 1. Hindi words with timestamps (uploads to S3, takes a minute or two)
+python scripts/transcribe_clip.py data/test_clip.mp4 --bucket andaaz-se-<yourname> --region us-east-1
+
+# 2. Hand points per frame, plus a preview video with the points drawn
+python scripts/hand_landmarks.py data/test_clip.mp4 --stride 2 --preview
+```
+
+Useful flags: `--speakers 2` labels who is talking if someone else asks questions; `--stride 2` processes every second frame, which halves the time; `--min-conf 0.3` finds more hands when the light is poor.
+
+### Check the results
+
+- `out/test_clip/transcript.txt`: does the Hindi read right?
+- `out/test_clip/words.json`: each word with `start` and `end` in seconds.
+- `out/test_clip/hands_preview.mp4`: watch it to see whether the hands are tracked while she shows an amount.
+- `out/test_clip/hands_summary.json`: `spans_with_hands` lists the time ranges where hands were seen.
+
+## Test clip for development
+
+Until the real recording is ready, a YouTube cooking clip stands in. Download it on your own machine:
+
+```bash
+mkdir -p data
+yt-dlp -f "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]" --merge-output-format mp4 -o data/test_clip.mp4 "https://youtu.be/H6CDzJR3jiE"
+```
+
+`data/` is in `.gitignore`. That clip is someone else's video, so it is for testing only. The public repo, screenshots and the demo video should use your own recording.
+
+## Offline tests
+
+No AWS account or model needed; fake stand-ins replace S3, Transcribe and the hand model.
+
+```bash
+pip install pytest
+python -m pytest -q tests
+```
+
+## Day 2 and 3 scripts
+
+| Script | What it does |
+|---|---|
+| `scripts/prep_video.py data/my_halwa.mp4` | steadies a shaky phone video (ffmpeg deshake), scales its long side to 1280 px (portrait or landscape) and fixes the frame rate at 30 fps so hand times line up with word times; no AWS |
+| `scripts/watch_stove.py data/my_halwa_steady.mp4 --out out/my_halwa` | keeps the sharpest frame every 5 s and writes `visual.json` (flame level, pan) for you to fill, or with `--describe` has Bedrock read the frames |
+| `scripts/align.py out/test_clip --video data/test_clip.mp4` | finds the vague amount words, reads her hand shape around each, writes `aligned.json` and a still per cue |
+| `scripts/make_recipe.py out/test_clip [--reference ref.txt]` | Strands agent on Amazon Bedrock (Nova Lite) writes `recipe.json` and `recipe.md`. Every detail is labelled: her words, from her hands, seen on video, or filled in (not from her, with where it came from) |
+| `lambda/app.py` | the upload page, one Lambda function with a function URL. Set `BUCKET`, and `UPLOAD_KEY` to a secret word so strangers can't run up your AWS bill; then share `<function url>/?key=<word>`. The Lambda role needs `s3:PutObject` and `s3:GetObject` on the bucket |
+| `scripts/worker.py --bucket ...` | watches `uploads/` in S3 and runs every step for each new video |
+
+The full step-by-step build guide, with AWS setup and costs, is in the Claude Doc "Andaaz Se build guide".
+
+## Plan
+
+- Day 1: timestamped Hindi words (Transcribe) and hand points (MediaPipe). **This step.**
+- Day 2: match words to gestures by time; map a few hand shapes (pinch, cupped palm) to rough amounts.
+- Day 3: a Strands agent on Amazon Bedrock writes the beginner recipe, keeping her cues; upload page on S3 + Lambda; test on a second clip.
+- Day 4: README, writeup listing AI tools used, demo under 3 minutes, submit.
+
+## If AWS is unavailable
+
+`scripts/transcribe_local.py` (faster-whisper, Hindi) writes the same files as `transcribe_clip.py`, and `make_recipe.py --provider ollama` runs the same Strands agent on a local model. See `submission/FALLBACK.md`.

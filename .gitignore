@@ -1,0 +1,12 @@
+# local media and outputs stay out of the public repo
+data/
+out/
+models/
+work/
+*.mp4
+*.webm
+*.flac
+*.wav
+__pycache__/
+.venv/
+.env
