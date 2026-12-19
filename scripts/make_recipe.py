@@ -34,12 +34,15 @@ from watch_stove import heat_periods
 
 DEFAULT_MODEL = "amazon.nova-lite-v1:0"
 DEFAULT_OLLAMA_MODEL = "qwen2.5:7b"  # local fallback; needs tool calling
+OLLAMA_CONTEXT = 20480  # tokens: system prompt + her words + the schema + the recipe it writes
+OLLAMA_MAX_OUTPUT = 7000  # tokens; a recipe with Hindi quotes runs 3,000-5,000. Stops a small model looping forever
 
 SYSTEM_PROMPT = """You turn an elder's spoken Hindi cooking video into a recipe a nervous beginner can follow.
 You get her words with timestamps, notes on what her hands showed when she used vague amounts,
 and sometimes notes on what the camera showed (flame level, what is in the pan) and a reference recipe.
 Rules:
-- Write the recipe in simple English. Keep her own Hindi words for each step in her_words, copied exactly.
+- Write the recipe in simple English. In her_words, quote her own Hindi words for the step, copied exactly
+  but short: the key phrase, at most about 12 words (the page links each step to that moment in the video).
   Leave her_words empty for a step she never spoke.
 - Keep her sensory cues (colour, smell, sound, texture: "jab tak ghee alag na ho jaye") as their own field. They matter more than times.
 - For a vague amount with a hand gesture, call amount_for_gesture and use its answer, marked "about".
@@ -59,8 +62,13 @@ Rules:
 - Gaps: when a beginner could not go on without a missing detail (an amount, a time, a heat level, a step she
   skipped), fill it from the reference recipe if one is given, otherwise from standard home practice for this dish.
   Mark it source "filled_in" and say in filled_note what you added and where from. Keep fills small and few.
+  Every filled-in amount is a guess about her cooking: also add a question to unclear so it can be checked
+  with her, e.g. "How much water for the dough? (filled in: about 1/2 cup)".
 - Never present a filled-in detail as hers. Never invent what she did; if you can't fill it sensibly, add it to unclear.
-- Keep the order she cooks in."""
+- Keep the order she cooks in.
+- It is a recipe and nothing else: no story, no introduction, no memories, no praise, no talk about her or
+  the family. Each instruction is one plain cooking action. Tips are short practical cooking tips only.
+- Give the recipe only by calling the Recipe tool, once. Do not write it out as text first."""
 
 
 class Ingredient(BaseModel):
@@ -75,7 +83,7 @@ class Ingredient(BaseModel):
 
 class Step(BaseModel):
     instruction: str = Field(description="one clear action for a beginner")
-    her_words: str = Field(description="her exact Hindi words for this step")
+    her_words: str = Field(description="a short quote of her exact Hindi words for this step (at most ~12 words)")
     cue: str | None = Field(default=None, description="what to look, smell or listen for before moving on")
     heat: Literal["off", "low", "medium", "high"] | None = Field(default=None, description="flame level for this step")
     heat_source: Literal["said", "on_screen", "told_later", "filled_in"] | None = None
@@ -90,7 +98,7 @@ class Recipe(BaseModel):
     title_hindi: str | None = None
     ingredients: list[Ingredient]
     steps: list[Step]
-    tips: list[str] = Field(default_factory=list)
+    tips: list[str] = Field(default_factory=list, description="short practical cooking tips only; no story")
     unclear: list[str] = Field(default_factory=list, description="things a beginner should ask her about")
 
 
@@ -195,7 +203,10 @@ def make_agent(model_id: str, region: str | None, temperature: float,
 
     if provider == "ollama":
         from strands.models.ollama import OllamaModel
-        model = OllamaModel(host=ollama_host, model_id=model_id, temperature=temperature)
+        # Ollama's default context is 4096 tokens and it silently drops the start of a longer prompt
+        # (the rules). Her Hindi words are token-heavy, so give the whole prompt and the recipe room.
+        model = OllamaModel(host=ollama_host, model_id=model_id, temperature=temperature,
+                            options={"num_ctx": OLLAMA_CONTEXT}, max_tokens=OLLAMA_MAX_OUTPUT, keep_alive="15m")
     else:
         from strands.models import BedrockModel
         model = BedrockModel(model_id=model_id, region_name=region, temperature=temperature)
@@ -264,7 +275,13 @@ def run(args: argparse.Namespace, agent=None) -> Path:
         model_id = DEFAULT_OLLAMA_MODEL
     agent = agent or make_agent(model_id, args.region, args.temperature, provider,
                                 getattr(args, "ollama_host", "http://localhost:11434"))
-    result = agent(prompt, structured_output_model=Recipe)
+    try:
+        result = agent(prompt, structured_output_model=Recipe)
+    except Exception as e:
+        if type(e).__name__ == "MaxTokensReachedException":
+            raise SystemExit("The model ran out of room before finishing the recipe (its output cap). "
+                             "Try again, or use a bigger model / Bedrock.") from e
+        raise
     recipe: Recipe = result.structured_output
     (out_dir / "recipe.json").write_text(recipe.model_dump_json(indent=2), encoding="utf-8")
     (out_dir / "recipe.md").write_text(to_markdown(recipe), encoding="utf-8")

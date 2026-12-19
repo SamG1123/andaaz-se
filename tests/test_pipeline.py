@@ -598,6 +598,7 @@ def test_make_recipe_ollama_provider_builds_local_agent(monkeypatch):
     monkeypatch.setattr(strands, "Agent", lambda **kw: kw)
     agent = make_recipe.make_agent("qwen2.5:7b", None, 0.2, "ollama", "http://localhost:11434")
     assert isinstance(agent["model"], FakeOllama) and seen["model_id"] == "qwen2.5:7b"
+    assert seen["options"]["num_ctx"] >= 8192 and seen["max_tokens"]  # 4096 cuts the prompt; no cap can loop
 
 
 # ---------- flame hidden but knob visible; things added without being named ----------
