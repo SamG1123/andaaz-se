@@ -821,3 +821,87 @@ def test_align_prefers_the_amount_she_says():
     aligned = align.align(words, [])
     prompt = make_recipe.build_prompt(aligned)
     assert "names the amount herself: 'आदा चम्मच'" in prompt
+
+
+# ---------- one-command local run and the results page ----------
+import make_page  # noqa: E402
+import run_local  # noqa: E402
+
+
+def local_args(video, out, **kw):
+    base = dict(video=str(video), out=str(out), stabilize=False, transcribe="local", bucket=None, whisper="medium",
+                vision="none", provider="ollama", model=None, ollama_host="http://localhost:11434", region=None,
+                reference=None, knob=None, knob_box=None, knob_at=None, redo=None)
+    base.update(kw)
+    return Namespace(**base)
+
+
+def fake_local_steps(out, order):
+    def mk(name, files=()):
+        def f(ns):
+            order.append(name)
+            for fn in files:
+                (out / fn).write_text("{}", encoding="utf-8")
+            if name == "prep":
+                Path(ns.out).write_bytes(b"video")
+        return f
+    return {"prep": mk("prep"), "words_local": mk("words", ["words.json"]), "words_aws": mk("words_aws", ["words.json"]),
+            "hands": mk("hands", ["hands.jsonl"]), "stove": mk("stove", ["frames.json"]), "align": mk("align"),
+            "recipe": mk("recipe"), "page": mk("page")}
+
+
+def test_run_local_runs_steps_skips_done_ones_and_explains_missing_model(tmp_path, monkeypatch, capsys):
+    video = tmp_path / "halwa.mp4"
+    video.write_bytes(b"v")
+    out = tmp_path / "out"
+    order = []
+    monkeypatch.setattr(run_local, "ollama_models", lambda host: ["qwen2.5:7b"])
+    run_local.run(local_args(video, out), steps=fake_local_steps(out, order))
+    assert order == ["prep", "words", "hands", "stove", "align", "recipe", "page"]
+    assert (out / "halwa_steady.mp4").exists()
+
+    order.clear()  # second run: the slow steps are done, only the quick ones run again
+    run_local.run(local_args(video, out, redo=["hands"]), steps=fake_local_steps(out, order))
+    assert order == ["hands", "align", "recipe", "page"]
+
+    order.clear()  # no local model: recipe is skipped with the command to fix it, the page is still built
+    monkeypatch.setattr(run_local, "ollama_models", lambda host: ["llama3:8b"])
+    run_local.run(local_args(video, out), steps=fake_local_steps(out, order))
+    assert order == ["align", "page"]
+    assert "ollama pull qwen2.5:7b" in capsys.readouterr().out
+    monkeypatch.setattr(run_local, "ollama_models", lambda host: None)
+    assert "isn't running" in run_local.recipe_ready(local_args(video, out))[1]
+    assert run_local.has_model(["qwen2.5:7b"], "qwen2.5:7b") and run_local.has_model(["llava:latest"], "llava")
+
+
+def test_results_page_shows_recipe_sources_hands_heat_and_questions(tmp_path):
+    out = tmp_path
+    (out / "recipe.json").write_text(json.dumps({
+        "title": "Matar kachori", "title_hindi": "मटर की कचौड़ी",
+        "ingredients": [{"name": "Cumin", "amount": "a pinch", "source": "said", "at_seconds": 66.0},
+                        {"name": "Sugar <b>", "amount": "about 1 tsp", "source": "filled_in", "filled_note": "she didn't say"}],
+        "steps": [{"instruction": "Heat oil.", "her_words": "कडाई में तेल डाले", "source": "her_words", "heat": "medium",
+                   "heat_source": "on_screen", "at_seconds": 53.9}],
+        "unclear": ["How much water for the dough?"]}, ensure_ascii=False), encoding="utf-8")
+    (out / "aligned.json").write_text(json.dumps({"cues": [
+        {"phrase": "तोड़ा सा", "start": 66.4, "said_amount": "एक चुटकी", "gesture": "unknown"},
+        {"phrase": "थोड़ी सी", "start": 195.9, "gesture": "two_hands", "amount_guess": "a size", "frames_seen": 3,
+         "agreement": 0.5, "still": "cue_1.jpg"}]}, ensure_ascii=False), encoding="utf-8")
+    (out / "visual.json").write_text(json.dumps({"how": "DRAFT", "notes": [
+        {"t": 74, "heat": "medium", "heat_from": "knob"}, {"t": 452, "heat": "off", "heat_from": "knob"}]}),
+        encoding="utf-8")
+    (out / "notes.json").write_text(json.dumps({"answers": [{"about": "How much water for the dough?",
+                                                             "answer": "aadha glass"}]}), encoding="utf-8")
+    (out / "words.json").write_text(json.dumps([{"word": "आज", "start": 0.0, "end": 0.3}], ensure_ascii=False),
+                                    encoding="utf-8")
+    html = make_page.build(out, video=str(out / "clip_steady.mp4"))
+    assert "Matar kachori" in html and "मटर की कचौड़ी" in html
+    assert "Sugar &lt;b&gt;" in html and "<b>Sugar <b>" not in html  # text is escaped
+    assert 'class="tag filled"' in html and "she didn&#x27;t say" in html
+    assert "she names it: <b>एक चुटकी</b>" in html
+    assert "weak reading (3 frames, 50% agree)" in html and "her hands are out of view" in html
+    assert 'class="h-medium"' in html and 'class="h-off"' in html and "draft: check before use" in html
+    assert "→ aadha glass" in html
+    assert 'data-t="66.0"' in html and '<video id="v" src="clip_steady.mp4#t=1"' in html
+    empty = make_page.build(tmp_path / "nothing")
+    assert "Not written yet" in empty

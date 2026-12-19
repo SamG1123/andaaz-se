@@ -1,6 +1,6 @@
 # If the AWS review hasn't finished by Saturday midday (Dec 19, 12:00 IST)
 
-Run the same pipeline on your laptop. Nothing else changes: align.py, watch_stove.py (hand notes) and the page labels are the same.
+Run the same pipeline on your laptop with one command: `python scripts/run_local.py recipe1.mp4`. It skips finished steps, skips the recipe step with the reason if the model isn't there yet, and always builds `out/<clip>/index.html`.
 
 | AWS part | Laptop fallback | Command |
 |---|---|---|

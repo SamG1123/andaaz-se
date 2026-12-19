@@ -238,6 +238,8 @@ def run(args: argparse.Namespace) -> Path:
     visual = json.loads(vpath.read_text(encoding="utf-8")) if vpath.exists() else None
     result = align(words, frames, debug=args.debug, visual=visual)
     if args.video:
+        for old in [*out_dir.glob("cue_*.jpg"), *out_dir.glob("add_*.jpg")]:  # stills from an earlier run
+            old.unlink()
         for prefix, items in (("cue", result["cues"]), ("add", result["adds"])):
             for n, c in enumerate(items):
                 if "frame" in c:
