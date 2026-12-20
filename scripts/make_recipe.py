@@ -34,7 +34,7 @@ from gestures import AMOUNTS, amount_for
 from watch_stove import heat_periods
 
 DEFAULT_MODEL = "amazon.nova-lite-v1:0"
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"  # cloud fallback while AWS is unavailable; key in GEMINI_API_KEY
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"  # cloud fallback while AWS is unavailable; key in GEMINI_API_KEY
 DEFAULT_OLLAMA_MODEL = "qwen2.5:3b"  # local fallback; needs tool calling. 7b is better but too slow on a laptop CPU
 OLLAMA_CONTEXT = 20480  # tokens: system prompt + her words + the schema + the recipe it writes
 # Ollama spreads work over every core; on laptop chips with fast and slow cores that made writing 3-4x slower
@@ -54,9 +54,13 @@ Rules:
   If she names the amount herself, use her words. Her hands are often holding a spoon or jar, so a gesture seen
   with few frames or low agreement is weak evidence. Not every "थोड़ा" is an amount ("थोड़ा फ्राई करें" means fry
   a little): read her sentence.
+- Check every hand reading against the ingredient. If it makes no sense for it (tablespoons of hing or haldi,
+  "both hands" of a spice, a pinch of oil to grease the dough), do not use it: fill the amount from the reference
+  recipe as "filled_in", and ask her.
 - Heat: the video notes give heat settings as time ranges, read from the flame, the knob or a display.
   Give each step the setting in force at its time, with heat_source "on_screen". Before the first reading
-  the heat is not known.
+  the heat is not known. Give heat only to steps cooked on the stove: leave it empty for grinding, kneading,
+  resting, shaping or filling, even if the stove is on at that time.
 - Things she added without naming: list each as an ingredient with source "on_screen". Name it by how it
   looked, with your best guess after it, e.g. "yellow powder (looks like turmeric)"; the reference recipe can
   help you guess. Never state the guess as fact. Amount: if her hand showed a gesture, call amount_for_gesture;
@@ -69,6 +73,7 @@ Rules:
   Mark it source "filled_in" and say in filled_note what you added and where from. Keep fills small and few.
   Every filled-in amount is a guess about her cooking: also add a question to unclear so it can be checked
   with her, e.g. "How much water for the dough? (filled in: about 1/2 cup)".
+- In unclear, write times as m:ss (2:52), never in seconds.
 - Never present a filled-in detail as hers. Never invent what she did; if you can't fill it sensibly, add it to unclear.
 - Keep the order she cooks in.
 - It is a recipe and nothing else: no story, no introduction, no memories, no praise, no talk about her or

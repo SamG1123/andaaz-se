@@ -156,7 +156,7 @@ def main(argv=None) -> None:
     p.add_argument("--provider", choices=["ollama", "gemini", "bedrock"], default="ollama",
                    help="model for the recipe: ollama (local, default), gemini (Google; key in .env) or bedrock (AWS)")
     p.add_argument("--model", default=None,
-                   help="recipe model id (default qwen2.5:3b on Ollama, gemini-2.5-flash on Gemini, Nova Lite on Bedrock)")
+                   help="recipe model id (default qwen2.5:3b on Ollama, gemini-3.5-flash on Gemini, Nova Lite on Bedrock)")
     p.add_argument("--ollama-host", default="http://localhost:11434")
     p.add_argument("--region", default=None, help="AWS region, for the AWS options")
     p.add_argument("--reference", default=None, help="a published recipe for the same dish, to fill gaps")
