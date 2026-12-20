@@ -5,7 +5,8 @@ My nani never measures anything. Ask her how much salt and she says "itna sa" an
 Made for **WeMakeDevs Winter Hacks on AWS**.
 
 - **Try it:** https://7r6paqqhxhcno6m4eg67wzwnam0oayvo.lambda-url.us-east-1.on.aws/
-- **Demo video:** https://youtu.be/lUxFKsRThs8
+- **Demo video:** https://youtu.be/ljBymDbmjrQ
+- **Recipe video (the one used in the demo):** https://youtu.be/W7tRx7CE9ok
 
 You can upload from your phone, no app or login. There's a limit of 10 videos a day (for everyone combined) and 20 minutes per video, because every video costs me real money on AWS. Uploaded videos get deleted after 7 days.
 
@@ -102,10 +103,3 @@ python -m pytest -q tests
 - `tests/`: offline tests
 - `submission/`: demo script, writeup, architecture diagram
 - `examples/`: a reference recipe you can pass with `--reference` on local runs, to fill gaps
-
-## What's next
-
-- Remember each person's "itna" (her pinch vs my pinch)
-- Let the family fix an amount on the page and regenerate
-- More languages
-- Maybe a live mode that follows along while she cooks

@@ -2,7 +2,7 @@
 
 **Live:** https://7r6paqqhxhcno6m4eg67wzwnam0oayvo.lambda-url.us-east-1.on.aws/
 **Code:** https://github.com/SamG1123/andaaz-se
-**Demo:** https://youtu.be/lUxFKsRThs8
+**Demo:** https://youtu.be/ljBymDbmjrQ
 
 ## About the project
 
