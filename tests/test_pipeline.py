@@ -242,7 +242,7 @@ def test_recipe_with_fake_agent(tmp_path):
 
     class FakeAgent:
         def __call__(self, prompt, structured_output_model=None):
-            seen["prompt"] = prompt
+            seen.setdefault("prompt", prompt)  # the recipe prompt, not the translation
             r = structured_output_model(
                 title="Ghee carrots", title_hindi="गाजर",
                 ingredients=[{"name": "Ghee (घी)", "amount": "about 1/8 tsp", "source": "gesture", "at_seconds": 0.8}],
@@ -253,7 +253,8 @@ def test_recipe_with_fake_agent(tmp_path):
     make_recipe.run(Namespace(out_dir=str(tmp_path), model="x", region=None, temperature=0.2), agent=FakeAgent())
     assert "her hand shows: pinch" in seen["prompt"]
     md = (tmp_path / "recipe.md").read_text(encoding="utf-8")
-    assert "Ghee" in md and "from her hands" in md and "अब इतना सा" in md and "Ask her about" in md
+    assert "Ghee" in md and "from her hands" in md and "Ask her about" in md and "अब इतना सा" not in md
+    assert "अब इतना सा" in (tmp_path / "recipe_hi.md").read_text(encoding="utf-8")  # her words: Hindi version only
     assert json.loads((tmp_path / "recipe.json").read_text(encoding="utf-8"))["title"] == "Ghee carrots"
 
 
@@ -732,7 +733,7 @@ def test_recipe_writes_notes_for_open_questions_and_keeps_answers(tmp_path):
 
     class FakeAgent:
         def __call__(self, prompt, structured_output_model=None):
-            seen["prompt"] = prompt
+            seen.setdefault("prompt", prompt)  # the recipe prompt, not the translation
             return SimpleNamespace(structured_output=structured_output_model(
                 title="Halwa",
                 ingredients=[{"name": "Carrots", "amount": "1 kg", "source": "told_later"},
@@ -831,6 +832,7 @@ import run_local  # noqa: E402
 
 def local_args(video, out, **kw):
     base = dict(video=str(video), out=str(out), stabilize=False, transcribe="local", bucket=None, whisper="medium",
+                language="hi",
                 vision="none", provider="ollama", model=None, ollama_host="http://localhost:11434", region=None,
                 reference=None, knob=None, knob_box=None, knob_at=None, redo=None)
     base.update(kw)
@@ -944,3 +946,183 @@ def test_load_env_reads_keys_without_overriding(tmp_path, monkeypatch):
     assert os.environ["GEMINI_API_KEY"] == "abc123" and os.environ["OTHER_KEY"] == "x=y"
     assert os.environ["ALREADY"] == "shell"
     make_recipe.load_env(tmp_path / "missing.env")  # no file: nothing happens
+
+
+# ---------- Hindi version and the cookbook pages ----------
+import re  # noqa: E402
+import make_cookbook  # noqa: E402
+
+EN_RECIPE = {
+    "title": "Matar Kachori", "title_hindi": "मटर की कचौड़ी",
+    "ingredients": [
+        {"name": "Green peas", "group": "For the filling", "amount": "1 bowl", "source": "said", "at_seconds": 0.0},
+        {"name": "Asafoetida", "group": "For the filling", "amount": "a pinch", "source": "filled_in",
+         "filled_note": "typical amount"},
+        {"name": "Wheat flour", "group": "For the dough", "amount": "1.5 bowls", "source": "said"}],
+    "steps": [
+        {"stage": "Make the filling", "instruction": "Heat oil in a kadhai.", "her_words": "कडाई में तेल डाले",
+         "heat": "medium", "heat_source": "on_screen", "at_seconds": 53.0, "cue": "Cumin crackles."},
+        {"stage": "Make the dough", "instruction": "Knead a firm dough.", "her_words": "", "source": "filled_in"}],
+    "tips": ["Fry on medium heat."], "unclear": ["At 2:52, how much water?"]}
+HI_TEXT = {
+    "title": "मटर की कचौड़ी", "title_hindi": "मटर की कचौड़ी",
+    "ingredients": [
+        {"name": "हरी मटर", "group": "भरावन के लिए", "amount": "1 कटोरी", "source": "gesture", "at_seconds": 9.0},
+        {"name": "हींग", "group": "भरावन के लिए", "amount": "1 चुटकी", "source": "said"},
+        {"name": "गेहूँ का आटा", "group": "आटे के लिए", "amount": "डेढ़ कटोरी", "source": "said"}],
+    "steps": [
+        {"stage": "भरावन बनाएँ", "instruction": "कड़ाही में तेल गरम करें।", "her_words": "बदला हुआ",
+         "heat": "high", "cue": "जीरा चटकने लगे।"},
+        {"stage": "आटा गूँधें", "instruction": "सख़्त आटा गूँध लें।", "her_words": ""}],
+    "tips": ["मध्यम आँच पर तलें।"], "unclear": ["2:52 पर, पानी कितना?"]}
+
+
+def visible_text(html: str) -> str:
+    html = re.sub(r"<style>.*?</style>", " ", html, flags=re.S)
+    return re.sub(r"<[^>]+>", " ", html)
+
+
+def test_translate_takes_only_text_from_the_translator():
+    en = make_recipe.Recipe(**EN_RECIPE)
+
+    def translator(prompt, structured_output_model=None):
+        assert "Matar Kachori" in prompt
+        return SimpleNamespace(structured_output=structured_output_model(**HI_TEXT))
+    hi = make_recipe.translate(en, translator)
+    assert hi.title == "मटर की कचौड़ी" and hi.ingredients[0].name == "हरी मटर" and hi.steps[1].stage == "आटा गूँधें"
+    # where things came from, times, heat and her own words stay as in the English recipe
+    assert [i.source for i in hi.ingredients] == ["said", "filled_in", "said"] and hi.ingredients[0].at_seconds == 0.0
+    assert hi.steps[0].heat == "medium" and hi.steps[0].her_words == "कडाई में तेल डाले"
+    assert hi.unclear == ["2:52 पर, पानी कितना?"]
+    md = make_recipe.to_markdown(hi, "hi")
+    assert "## सामग्री" in md and "आँच: मध्यम" in md and "उनके शब्द" in md and "Ingredients" not in md
+
+    short = dict(HI_TEXT, steps=HI_TEXT["steps"][:1])
+    with pytest.raises(ValueError):
+        make_recipe.translate(en, lambda p, structured_output_model=None:
+                              SimpleNamespace(structured_output=structured_output_model(**short)))
+
+
+def test_cookbook_pages_keep_each_language_on_its_own(tmp_path):
+    hi = make_recipe.translate(make_recipe.Recipe(**EN_RECIPE), lambda p, structured_output_model=None:
+                               SimpleNamespace(structured_output=structured_output_model(**HI_TEXT)))
+    en_html = make_cookbook.page_html(EN_RECIPE, "en", "cover.jpg")
+    hi_html = make_cookbook.page_html(hi.model_dump(), "hi", "cover.jpg")
+    en_text, hi_text = visible_text(en_html), visible_text(hi_html)
+    assert not re.search(r"[\u0900-\u097F]", en_text), "Hindi script on the English page"
+    assert not re.search(r"[A-Za-z]", hi_text), "Latin letters on the Hindi page"
+    assert "Matar Kachori" in en_text and "For the filling" in en_text and "Make the dough" in en_text
+    assert "Heat: medium" in en_text and "Look for: Cumin crackles." in en_text and "At 2:52, how much water?" in en_text
+    assert "†" in en_text and "not said in the video" in en_text  # the filled-in mark and its key
+    assert "आँच: मध्यम" in hi_text and "सामग्री" in hi_text and "उनसे पूछ लें" in hi_text
+    assert "कडाई में तेल डाले" not in hi_text  # her raw transcript stays on the results page
+
+    out = tmp_path / "clip"
+    out.mkdir()
+    (out / "recipe.json").write_text(json.dumps(EN_RECIPE, ensure_ascii=False), encoding="utf-8")
+    (out / "recipe_hi.json").write_text(hi.model_dump_json(), encoding="utf-8")
+    printed = []
+    made = make_cookbook.run(Namespace(out_dir=str(out), video=None),
+                             printer=lambda html, pdf: printed.append(html.name) or pdf)
+    assert printed == ["cookbook_en.html", "cookbook_hi.html"] and [p.name for p in made] == ["cookbook_en.pdf", "cookbook_hi.pdf"]
+
+
+def test_gemini_vision_answers_like_converse_and_waits_on_rate_limits():
+    import watch_stove
+    calls, waits = [], []
+
+    class Busy(Exception):
+        code = 429
+
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            calls.append((model, len(contents)))
+            if len(calls) == 1:
+                raise Busy("RESOURCE_EXHAUSTED")
+            return SimpleNamespace(text='[{"t": 1.0, "heat": "low"}]')
+
+    vision = watch_stove.GeminiVision(client=SimpleNamespace(models=FakeModels()), sleep=waits.append, fallbacks=[])
+    msg = [{"role": "user", "content": [{"text": "frames"}, {"image": {"format": "jpeg", "source": {"bytes": b"\xff\xd8x"}}}]}]
+    reply = vision.converse(modelId="gemini-x", messages=msg, inferenceConfig={"temperature": 0.0})
+    assert reply["output"]["message"]["content"][0]["text"].startswith('[{"t": 1.0')
+    assert calls == [("gemini-x", 2), ("gemini-x", 2)] and waits == [5]
+
+    class Broken(FakeModels):
+        def generate_content(self, model, contents, config):
+            raise ValueError("bad request")
+    with pytest.raises(ValueError):  # a real error is not retried
+        watch_stove.GeminiVision(client=SimpleNamespace(models=Broken()), sleep=waits.append).converse("m", msg)
+
+
+def test_gemini_vision_moves_to_another_model_when_one_stays_busy():
+    import watch_stove
+    calls = []
+
+    class Busy(Exception):
+        code = 503
+
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            calls.append(model)
+            if model == "lite":
+                raise Busy("UNAVAILABLE")
+            return SimpleNamespace(text="[]")
+
+    v = watch_stove.GeminiVision(client=SimpleNamespace(models=FakeModels()), retries=1, sleep=lambda s: None,
+                                 fallbacks=["flash"])
+    msg = [{"role": "user", "content": [{"text": "x"}]}]
+    v.converse("lite", msg)
+    v.converse("lite", msg)  # the next batch goes straight to the model that answered
+    assert calls == ["lite", "lite", "flash", "flash"]
+
+
+def test_problems_finds_wrong_script_implausible_hands_and_missing_questions():
+    r = make_recipe.Recipe(**{
+        "title": "Kachori",
+        "ingredients": [{"name": "Cumin seeds", "amount": "एक चुटकी", "source": "said"},
+                        {"name": "Asafoetida (hing)", "amount": "about 2 to 3 tbsp", "source": "gesture"},
+                        {"name": "Water", "amount": "about 1/2 cup", "source": "filled_in"}],
+        "steps": [{"instruction": "Fry.", "her_words": "तलो"}],
+        "unclear": ["How much hing?"]})
+    found = make_recipe.problems(r, "en")
+    assert any("ingredient 1 amount has Hindi" in p for p in found)
+    assert any("Asafoetida" in p and "makes no sense" in p for p in found)
+    assert any(p.startswith("Water (filled_in) has no question") for p in found)
+    assert not any("Asafoetida (hing) (gesture) has no question" in p for p in found)  # "hing" is asked about
+    hi = make_recipe.Recipe(title="कचौड़ी", ingredients=[{"name": "जीरा", "amount": "1 tsp", "source": "said"}],
+                            steps=[{"instruction": "तलें।", "her_words": "fry"}])
+    assert make_recipe.problems(hi, "hi") == ["ingredient 1 amount has English (Latin letters): '1 tsp'. Write it in Hindi only."]
+
+    fixed = make_recipe.Recipe(**{**r.model_dump(), "ingredients": [
+        {"name": "Cumin seeds", "amount": "a pinch", "source": "said"},
+        {"name": "Asafoetida (hing)", "amount": "a pinch", "source": "filled_in"},
+        {"name": "Water", "amount": "about 1/2 cup", "source": "filled_in"}],
+        "unclear": ["How much hing?", "How much water?"]})
+    asked = []
+
+    def agent(prompt, structured_output_model=None):
+        asked.append(prompt)
+        return SimpleNamespace(structured_output=fixed)
+    assert make_recipe.fix_until_clean(r, agent) is fixed and len(asked) == 1 and "एक चुटकी" in asked[0]
+
+
+def test_times_in_seconds_become_mmss_and_vague_amounts_are_flagged():
+    assert make_recipe.times_as_mmss("At 172.0s how much water?") == "At 2:52 how much water?"
+    assert make_recipe.times_as_mmss("492.0 सेकंड पर कितना तेल?") == "8:12 पर कितना तेल?"
+    assert make_recipe.times_as_mmss("Use 2 cups (salt)") == "Use 2 cups (salt)"  # only times change
+    r = make_recipe.Recipe(title="x", ingredients=[{"name": "Haldi", "amount": "a little", "source": "said"},
+                                                   {"name": "Peas", "amount": "1 bowl", "source": "said"}],
+                           steps=[], unclear=["haldi?"])
+    found = make_recipe.problems(r)
+    assert len(found) == 1 and found[0].startswith("Haldi: 'a little' is not an amount")
+
+
+def test_notes_keep_answers_and_drop_stale_questions(tmp_path):
+    n = tmp_path / "notes.json"
+    make_recipe.update_notes(n, ["Old question?", "Water?"])
+    data = json.loads(n.read_text(encoding="utf-8"))
+    data["answers"][1]["answer"] = "aadha glass"
+    n.write_text(json.dumps(data), encoding="utf-8")
+    make_recipe.update_notes(n, ["Water?", "Oil?"])
+    got = {a["about"]: a["answer"] for a in json.loads(n.read_text(encoding="utf-8"))["answers"]}
+    assert got == {"Water?": "aadha glass", "Oil?": ""}

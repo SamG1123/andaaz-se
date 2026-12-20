@@ -48,6 +48,8 @@ KNOWN_HEATS = {"off", "low", "medium", "high"}
 HEAT_FROM = ["flame", "knob", "display", "none"]
 DEFAULT_MODEL = "amazon.nova-lite-v1:0"
 DEFAULT_OLLAMA_VISION = "qwen2.5vl:7b"
+DEFAULT_GEMINI_VISION = "gemini-3.5-flash-lite"  # cloud fallback while AWS is unavailable; key in GEMINI_API_KEY
+GEMINI_VISION_FALLBACKS = ["gemini-3.7-flash", "gemini-3.5-flash"]  # when the first is overloaded or out of quota
 SHAKE_WINDOW_S = 10.0  # a lone odd reading this close to agreeing neighbours is camera shake
 KNOB_CROP_MIN = 256  # knob close-ups are scaled up to at least this many pixels wide
 KNOB_CROP_MAX = 512  # ...and down to at most this, to keep requests small
@@ -391,6 +393,48 @@ class OllamaVision:
         return {"output": {"message": {"content": [{"text": reply.get("message", {}).get("content", "")}]}}}
 
 
+class GeminiVision:
+    """Google Gemini answering in the same shape as Bedrock's converse(). Waits and retries when the free tier
+    says too many requests."""
+
+    def __init__(self, client=None, retries: int = 4, sleep=None, fallbacks=None):
+        if client is None:
+            from google import genai
+            client = genai.Client()  # key from GEMINI_API_KEY
+        self.client, self.retries = client, retries
+        self.fallbacks = list(GEMINI_VISION_FALLBACKS if fallbacks is None else fallbacks)
+        self.current = None  # the model that answered last, once the first one was busy
+        import time
+        self.sleep = sleep or time.sleep
+
+    def converse(self, modelId, messages, inferenceConfig=None):
+        from google.genai import types
+        parts = []
+        for part in messages[0]["content"]:
+            if "text" in part:
+                parts.append(types.Part.from_text(text=part["text"]))
+            elif "image" in part:
+                parts.append(types.Part.from_bytes(data=part["image"]["source"]["bytes"], mime_type="image/jpeg"))
+        config = types.GenerateContentConfig(temperature=(inferenceConfig or {}).get("temperature", 0.0))
+        first = self.current or modelId
+        models = [first] + [m for m in [modelId, *self.fallbacks] if m != first]
+        for n, model in enumerate(models):
+            for attempt in range(self.retries + 1):
+                try:
+                    reply = self.client.models.generate_content(model=model, contents=parts, config=config)
+                    self.current = model  # stay on the model that answered
+                    return {"output": {"message": {"content": [{"text": reply.text or ""}]}}}
+                except Exception as e:  # rate limit or a busy server: wait and try again, then another model
+                    busy = getattr(e, "code", None) in (429, 500, 503) or "RESOURCE_EXHAUSTED" in str(e)
+                    if not busy:
+                        raise
+                    if attempt == self.retries:
+                        if n + 1 == len(models):
+                            raise
+                        break
+                    self.sleep(min(60, 5 * 2 ** attempt))
+
+
 def run(args: argparse.Namespace, client=None) -> Path:
     out_dir = Path(args.out)
     if getattr(args, "find_knob", False):
@@ -416,11 +460,14 @@ def run(args: argparse.Namespace, client=None) -> Path:
             if provider == "ollama":
                 client = OllamaVision(getattr(args, "ollama_host", "http://localhost:11434"))
                 model = DEFAULT_OLLAMA_VISION if model == DEFAULT_MODEL else model
+            elif provider == "gemini":
+                client = GeminiVision()
+                model = DEFAULT_GEMINI_VISION if model == DEFAULT_MODEL else model
             else:
                 import boto3
                 client = boto3.Session(region_name=args.region).client("bedrock-runtime")
         notes = describe(frames, out_dir, client, model, knob=knob)
-        data = {"source": "ollama" if provider == "ollama" else "bedrock", "notes": notes}
+        data = {"source": provider if provider in ("ollama", "gemini") else "bedrock", "notes": notes}
         if knob:
             data["knob"] = knob
     elif visual.exists():
@@ -453,6 +500,8 @@ def utf8_output() -> None:
 
 def main(argv=None) -> None:
     utf8_output()
+    from make_recipe import load_env  # API keys from .env
+    load_env()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("video")
     p.add_argument("--out", required=True, help="the clip's output folder, e.g. out/my_recording")
@@ -460,7 +509,7 @@ def main(argv=None) -> None:
                    help="one frame per this many seconds (default 3; adding something takes a few seconds)")
     p.add_argument("--min-sharp", type=float, default=40.0, help="skip frames blurrier than this (default 40)")
     p.add_argument("--describe", action="store_true", help="ask an image model to read the frames")
-    p.add_argument("--provider", choices=["bedrock", "ollama"], default="bedrock",
+    p.add_argument("--provider", choices=["bedrock", "gemini", "ollama"], default="bedrock",
                    help="bedrock (default, needs AWS) or ollama (local vision model)")
     p.add_argument("--ollama-host", default="http://localhost:11434")
     p.add_argument("--region", default=None)

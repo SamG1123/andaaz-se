@@ -61,8 +61,11 @@ def run(args: argparse.Namespace, model=None) -> Path:
     if model is None:
         from faster_whisper import WhisperModel
         model = WhisperModel(args.model, device="cpu", compute_type="int8")
-    segments, _info = model.transcribe(load_audio(video), language="hi", word_timestamps=True,
-                                       vad_filter=True, beam_size=5)
+    language = getattr(args, "language", "hi") or "hi"
+    segments, info = model.transcribe(load_audio(video), language=None if language == "auto" else language,
+                                      word_timestamps=True, vad_filter=True, beam_size=5)
+    if language == "auto":
+        print(f"Detected language: {getattr(info, 'language', '?')}")
     words, text = to_words(segments)
     (out_dir / "words.json").write_text(json.dumps(words, ensure_ascii=False, indent=2), encoding="utf-8")
     (out_dir / "transcript.txt").write_text(text + "\n", encoding="utf-8")
@@ -85,6 +88,7 @@ def main(argv=None) -> None:
     p.add_argument("video", help="the cooking clip (steadied or not; only the audio is used)")
     p.add_argument("--out", default=None, help="output folder (default out/<clip name>)")
     p.add_argument("--model", default="medium", help="faster-whisper model size: small, medium or large-v3")
+    p.add_argument("--language", default="hi", help="spoken language code (hi, en, ...) or auto (default hi)")
     run(p.parse_args(argv))
 
 

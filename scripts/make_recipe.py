@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 
 from typing import Literal
@@ -34,7 +35,16 @@ from gestures import AMOUNTS, amount_for
 from watch_stove import heat_periods
 
 DEFAULT_MODEL = "amazon.nova-lite-v1:0"
-DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"  # cloud fallback while AWS is unavailable; key in GEMINI_API_KEY
+# Cloud fallback while AWS is unavailable (key in GEMINI_API_KEY). Lite answers in seconds on the free tier;
+# when a model is overloaded or out of quota the next one is tried.
+GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.7-flash", "gemini-3.5-flash"]
+DEFAULT_GEMINI_MODEL = GEMINI_MODELS[0]
+
+
+def is_busy(e: Exception) -> bool:
+    """Overloaded or out of quota: worth trying another model, not a mistake in the request."""
+    text = f"{type(e).__name__} {e}"
+    return any(k in text for k in ("Throttled", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "high demand", "429", "503"))
 DEFAULT_OLLAMA_MODEL = "qwen2.5:3b"  # local fallback; needs tool calling. 7b is better but too slow on a laptop CPU
 OLLAMA_CONTEXT = 20480  # tokens: system prompt + her words + the schema + the recipe it writes
 # Ollama spreads work over every core; on laptop chips with fast and slow cores that made writing 3-4x slower
@@ -46,10 +56,17 @@ SYSTEM_PROMPT = """You turn an elder's spoken Hindi cooking video into a recipe 
 You get her words with timestamps, notes on what her hands showed when she used vague amounts,
 and sometimes notes on what the camera showed (flame level, what is in the pan) and a reference recipe.
 Rules:
-- Write the recipe in simple English. In her_words, quote her own Hindi words for the step, copied exactly
+- Write the recipe in simple English, and only English: no Hindi or Devanagari in any field except her_words and
+  title_hindi (a separate Hindi version is made from yours). Name ingredients in English ("Asafoetida (hing)" is
+  fine in Latin letters) and give amounts in English ("1 bowl", "half a spoon", "a pinch").
+- Group ingredients by what they are for when the dish has parts (group "For the filling", "For the dough",
+  "For frying"), and give each step a short stage name ("Make the filling", "Make the dough", "Shape and fry").
+  Leave both empty for a simple dish. In her_words, quote her own Hindi words for the step, copied exactly
   but short: the key phrase, at most about 12 words (the page links each step to that moment in the video).
   Leave her_words empty for a step she never spoke.
 - Keep her sensory cues (colour, smell, sound, texture: "jab tak ghee alag na ho jaye") as their own field. They matter more than times.
+  Leave cue empty when there is no real sign to look for; never just restate the step ("oil heated").
+- Keep her units: कटोरी is a bowl, चम्मच a spoon, चुटकी a pinch. Never turn them into cups, tsp or tbsp.
 - For a vague amount with a hand gesture, call amount_for_gesture and use its answer, marked "about".
   If she names the amount herself, use her words. Her hands are often holding a spoon or jar, so a gesture seen
   with few frames or low agreement is weak evidence. Not every "थोड़ा" is an amount ("थोड़ा फ्राई करें" means fry
@@ -82,7 +99,8 @@ Rules:
 
 
 class Ingredient(BaseModel):
-    name: str = Field(description="ingredient in English, Hindi name in brackets if she said it")
+    name: str = Field(description="ingredient in English only (Latin letters)")
+    group: str = Field(default="", description="what it is for, e.g. 'For the filling'; empty for a simple dish")
     amount: str = Field(description="amount as she said it, or the gesture-based estimate starting with 'about'")
     source: Literal["said", "gesture", "on_screen", "told_later", "filled_in", "unknown"] = Field(
         description="'said' if she said it, 'gesture' if from her hands, 'on_screen' if only seen on video, "
@@ -92,6 +110,7 @@ class Ingredient(BaseModel):
 
 
 class Step(BaseModel):
+    stage: str = Field(default="", description="short stage name, e.g. 'Make the filling'; empty for a simple dish")
     instruction: str = Field(description="one clear action for a beginner")
     her_words: str = Field(description="a short quote of her exact Hindi words for this step (at most ~12 words)")
     cue: str | None = Field(default=None, description="what to look, smell or listen for before moving on")
@@ -136,7 +155,7 @@ def visual_lines(visual: dict | None) -> list[str]:
     pans = [n for n in notes if n.get("pan")]
     if not periods and not pans:
         return []
-    who = "an image model" if visual.get("source") in ("bedrock", "ollama") else "the person who filmed it"
+    who = "an image model" if visual.get("source") in ("bedrock", "ollama", "gemini") else "the person who filmed it"
     out = ["", f"What the camera shows (noted by {who}; she did not say these):"]
     if periods:
         out.append("Heat settings (each holds until the next):")
@@ -227,34 +246,205 @@ def make_agent(model_id: str, region: str | None, temperature: float,
                  callback_handler=None)
 
 
-def to_markdown(r: Recipe) -> str:
+TRANSLATE_PROMPT = """You translate a home recipe from English into simple, natural Hindi (Devanagari) for a home cook.
+Translate every text field: title, ingredient name, group and amount, filled_note, step stage, instruction, cue,
+tips and unclear. Write only Hindi: no English words in Latin letters (write common words the way Hindi speakers
+do: "मिक्सर", "कड़ाही"). Keep numbers as digits and fractions as 1/2, 1/4. Use Hindi cooking units: "छोटा चम्मच"
+(tsp), "बड़ा चम्मच" (tbsp), "कटोरी", "चुटकी", "कप". Keep the same items in the same order, one for one.
+Copy her_words exactly as given; do not translate or correct them. Keep times like 2:52 as they are.
+Say "filled in" as "अंदाज़ से", bowl as "कटोरी", spoon as "चम्मच", pinch as "चुटकी".
+Keep source, heat, heat_source and at_seconds unchanged. It is a recipe only: add nothing."""
+
+TEXT_FIELDS_INGREDIENT = ("name", "group", "amount", "filled_note")
+TEXT_FIELDS_STEP = ("stage", "instruction", "cue", "filled_note")
+REPAIR_ROUNDS = 2  # times a model is shown its mistakes and asked to fix them
+
+DEVANAGARI = re.compile(r"[\u0900-\u097F]")
+LATIN = re.compile(r"[A-Za-z]")
+SPICES = ("hing", "asafoetida", "haldi", "turmeric", "chilli", "chili", "garam masala", "masala", "salt", "sugar",
+          "ajwain", "carom", "cumin", "jeera", "coriander powder", "amchur", "pepper", "cardamom", "clove",
+          "हींग", "हल्दी", "मिर्च", "मसाला", "नमक", "चीनी", "अजवाइन", "जीरा")
+VAGUE_AMOUNTS = ("a little", "little", "some", "a few", "few", "a piece", "a bunch", "to taste", "as needed",
+                 "as required", "a lot", "plenty", "lots")
+BIG_AMOUNTS = ("tbsp", "tablespoon", "cup", "handful", "palm", "both hands", "बड़ा चम्मच", "कप", "मुट्ठी")
+
+
+def text_fields(r: Recipe):
+    """(where, text) for every field a reader sees, except her own words."""
+    yield "title", r.title
+    for n, i in enumerate(r.ingredients, 1):
+        for f in TEXT_FIELDS_INGREDIENT:
+            yield f"ingredient {n} {f}", getattr(i, f) or ""
+    for n, st in enumerate(r.steps, 1):
+        for f in TEXT_FIELDS_STEP:
+            yield f"step {n} {f}", getattr(st, f) or ""
+    for n, t in enumerate(r.tips, 1):
+        yield f"tip {n}", t
+    for n, u in enumerate(r.unclear, 1):
+        yield f"question {n}", u
+
+
+def problems(r: Recipe, lang: str = "en") -> list[str]:
+    """Rule breaks a model tends to make, found in code so they can be sent back to be fixed."""
+    out = []
+    wrong = DEVANAGARI if lang == "en" else LATIN
+    for where, text in text_fields(r):
+        if wrong.search(text):
+            script = "Hindi (Devanagari)" if lang == "en" else "English (Latin letters)"
+            want = "English" if lang == "en" else "Hindi"
+            out.append(f"{where} has {script}: {text!r}. Write it in {want} only.")
+    if lang == "en":
+        asked = " ".join(r.unclear).lower()
+        for i in r.ingredients:
+            name = i.name.lower()
+            if (i.source == "gesture" and any(sp in name for sp in SPICES)
+                    and any(b in i.amount.lower() for b in BIG_AMOUNTS)):
+                out.append(f"{i.name}: '{i.amount}' from a hand reading makes no sense for a spice. Fill a typical "
+                           f"amount (source filled_in) and ask her.")
+            amount = i.amount.lower().strip()
+            if i.source in ("said", "unknown", "gesture") and not re.search(r"\d", amount) and any(
+                    amount == v or amount.startswith(v + " ") or amount.startswith(v + ",") for v in VAGUE_AMOUNTS):
+                out.append(f"{i.name}: '{i.amount}' is not an amount a beginner can measure. Fill a typical amount "
+                           f"from the reference recipe or common practice, keep her words after it (e.g. 'about "
+                           f"1/4 spoon (she says a little)'), set source filled_in and ask her in unclear.")
+            words = [w for w in re.findall(r"[a-z]+", name) if len(w) > 2 and w not in ("for", "the", "and", "fresh",
+                                                                                        "powder", "seeds", "leaves")]
+            if i.source in ("filled_in", "gesture") and words and not any(w in asked for w in words):
+                out.append(f"{i.name} ({i.source}) has no question in unclear. Add one, with the filled-in amount.")
+    return out
+
+
+SECONDS = re.compile(r"\b(\d+(?:\.\d+)?)\s?(?:s|sec|secs|seconds|सेकंड)(?![A-Za-z\u0900-\u097F])")
+
+
+def times_as_mmss(text: str) -> str:
+    """'At 172.0s' -> 'At 2:52': models keep writing seconds however often they are told not to."""
+    return SECONDS.sub(lambda m: f"{int(float(m.group(1)) // 60)}:{int(float(m.group(1)) % 60):02d}", text)
+
+
+def tidy(r: Recipe) -> Recipe:
+    r.unclear = [times_as_mmss(u) for u in r.unclear]
+    for st in r.steps:
+        st.filled_note = times_as_mmss(st.filled_note) if st.filled_note else st.filled_note
+    return r
+
+
+def fix_until_clean(r: Recipe, agent, lang: str = "en", rounds: int = REPAIR_ROUNDS) -> Recipe:
+    """Show the model its rule breaks and take its corrected recipe, a few times at most."""
+    for _ in range(rounds):
+        found = problems(r, lang)
+        if not found:
+            break
+        print(f"  fixing {len(found)} problem(s) in the {'English' if lang == 'en' else 'Hindi'} version")
+        reply = agent("Your recipe breaks these rules. Fix them and return the whole recipe again, changing "
+                      "nothing else:\n- " + "\n- ".join(found[:40]), structured_output_model=Recipe)
+        fixed = reply.structured_output
+        if lang == "hi" and (len(fixed.ingredients) != len(r.ingredients) or len(fixed.steps) != len(r.steps)):
+            break  # a fix must not add or drop items
+        r = fixed
+    r = tidy(r)
+    left = problems(r, lang)
+    if left:
+        print(f"  {len(left)} problem(s) left in the {'English' if lang == 'en' else 'Hindi'} version: {left[0]}")
+    return r
+
+
+def make_translator(model_id: str, region: str | None, provider: str = "bedrock",
+                    ollama_host: str = "http://localhost:11434"):
+    """A Strands agent with no tools that turns the English recipe into Hindi."""
+    agent = make_agent(model_id, region, 0.1, provider, ollama_host)
+    from strands import Agent
+    return Agent(model=agent.model, system_prompt=TRANSLATE_PROMPT, callback_handler=None)
+
+
+def translate(recipe: Recipe, translator) -> Recipe:
+    """The Hindi version: text from the translator, everything else (sources, times, heat, her words) from the
+    English recipe, so a translation slip can't change what the recipe says or where it came from."""
+    result = translator("Translate this recipe into Hindi:\n" + recipe.model_dump_json(indent=1),
+                        structured_output_model=Recipe)
+    hi: Recipe = result.structured_output
+    if len(hi.ingredients) == len(recipe.ingredients) and len(hi.steps) == len(recipe.steps):
+        hi = fix_until_clean(hi, translator, "hi")
+    if len(hi.ingredients) != len(recipe.ingredients) or len(hi.steps) != len(recipe.steps):
+        raise ValueError(f"the Hindi version has {len(hi.ingredients)} ingredients and {len(hi.steps)} steps; "
+                         f"the English has {len(recipe.ingredients)} and {len(recipe.steps)}")
+    out = recipe.model_copy(deep=True)
+    out.title = hi.title_hindi or hi.title
+    out.title_hindi = hi.title_hindi or hi.title
+    for mine, theirs in zip(out.ingredients, hi.ingredients):
+        for f in TEXT_FIELDS_INGREDIENT:
+            setattr(mine, f, getattr(theirs, f))
+    for mine, theirs in zip(out.steps, hi.steps):
+        for f in TEXT_FIELDS_STEP:
+            setattr(mine, f, getattr(theirs, f))
+    out.tips, out.unclear = hi.tips, hi.unclear
+    return out
+
+
+MD_LABELS = {
+    "en": {"ingredients": "Ingredients", "steps": "Steps", "tips": "Tips", "ask": "Ask her about",
+           "says": "She says", "flame": "Flame", "watch": "Watch for", "filled": "Filled in",
+           "src": {"gesture": "from her hands", "on_screen": "seen on video, not said", "told_later": "she told us later",
+                   "filled_in": "filled in, not from her"},
+           "heat": {"on_screen": "seen on video", "filled_in": "filled in", "said": "she said",
+                    "told_later": "she told us later"},
+           "levels": {}},
+    "hi": {"ingredients": "सामग्री", "steps": "विधि", "tips": "सुझाव", "ask": "उनसे पूछें",
+           "says": "उनके शब्द", "flame": "आँच", "watch": "ध्यान दें", "filled": "अंदाज़ से भरा",
+           "src": {"gesture": "हाथ के इशारे से", "on_screen": "वीडियो में दिखा, बोला नहीं", "told_later": "बाद में बताया",
+                   "filled_in": "अंदाज़ से भरा, उनका नहीं"},
+           "heat": {"on_screen": "वीडियो में दिखा", "filled_in": "अंदाज़ से", "said": "उन्होंने बताया",
+                    "told_later": "बाद में बताया"},
+           "levels": {"off": "बंद", "low": "धीमी", "medium": "मध्यम", "high": "तेज़"}},
+}
+
+
+def grouped(items: list, key=lambda x: getattr(x, "group", "") if not isinstance(x, dict) else x.get("group", "")) -> list:
+    """Ingredients with each group together, groups in the order they first appear (a model may list
+    'For the filling' twice when she goes back to it)."""
+    first: dict[str, int] = {}
+    for n, it in enumerate(items):
+        first.setdefault(key(it) or "", n)
+    return sorted(items, key=lambda it: first[key(it) or ""])  # sorted() is stable: order inside a group kept
+
+
+def to_markdown(r: Recipe, lang: str = "en") -> str:
+    """The recipe as Markdown in one language. The English version leaves out her Hindi words;
+    the Hindi version has them."""
+    L = MD_LABELS[lang]
+
     def ts(x):
         return f" _({int(x // 60)}:{int(x % 60):02d})_" if x is not None else ""
-    out = [f"# {r.title}" + (f" ({r.title_hindi})" if r.title_hindi else ""), "", "## Ingredients", ""]
-    for i in r.ingredients:
-        mark = {"gesture": " (from her hands)", "on_screen": " (seen on video, not said)",
-                "told_later": " (she told us later)", "filled_in": " (filled in, not from her)"}.get(i.source, "")
+    out = [f"# {r.title}", "", f"## {L['ingredients']}", ""]
+    group = None
+    for i in grouped(r.ingredients):
+        if i.group and i.group != group:
+            group = i.group
+            out += ["", f"**{group}**", ""]
+        mark = f" ({L['src'][i.source]})" if i.source in L["src"] else ""
         note = f": {i.filled_note}" if i.source == "filled_in" and i.filled_note else ""
         out.append(f"- **{i.name}**: {i.amount}{mark}{note}{ts(i.at_seconds)}")
-    out += ["", "## Steps", ""]
+    out += ["", f"## {L['steps']}", ""]
+    stage = None
     for n, s in enumerate(r.steps, 1):
-        tag = {"on_screen": " _(seen on video)_", "told_later": " _(she told us later)_",
-               "filled_in": " _(filled in, not from her)_"}.get(s.source, "")
+        if s.stage and s.stage != stage:
+            stage = s.stage
+            out += ["", f"**{stage}**", ""]
+        tag = f" _({L['src'][s.source]})_" if s.source in ("on_screen", "told_later", "filled_in") else ""
         out.append(f"{n}. {s.instruction}{tag}{ts(s.at_seconds)}")
-        if s.her_words:
-            out.append(f"    - She says: \"{s.her_words}\"")
+        if s.her_words and lang == "hi":
+            out.append(f"    - {L['says']}: \"{s.her_words}\"")
         if s.heat:
-            where = {"on_screen": "seen on video", "filled_in": "filled in", "said": "she said",
-                     "told_later": "she told us later"}.get(s.heat_source or "", "")
-            out.append(f"    - Flame: {s.heat}" + (f" ({where})" if where else ""))
+            where = L["heat"].get(s.heat_source or "", "")
+            out.append(f"    - {L['flame']}: {L['levels'].get(s.heat, s.heat)}" + (f" ({where})" if where else ""))
         if s.cue:
-            out.append(f"    - Watch for: {s.cue}")
+            out.append(f"    - {L['watch']}: {s.cue}")
         if s.filled_note:
-            out.append(f"    - Filled in: {s.filled_note}")
+            out.append(f"    - {L['filled']}: {s.filled_note}")
     if r.tips:
-        out += ["", "## Tips", ""] + [f"- {t}" for t in r.tips]
+        out += ["", f"## {L['tips']}", ""] + [f"- {t}" for t in r.tips]
     if r.unclear:
-        out += ["", "## Ask her about", ""] + [f"- {u}" for u in r.unclear]
+        out += ["", f"## {L['ask']}", ""] + [f"- {u}" for u in r.unclear]
     return "\n".join(out) + "\n"
 
 
@@ -264,14 +454,15 @@ def update_notes(path: Path, unclear: list[str]) -> int:
         "how": "Ask her these, write her answer (in any language) in 'answer', and run make_recipe.py again. "
                "Leave an answer empty if she isn't sure.",
         "answers": []}
-    have = {str(a.get("about", "")).strip() for a in data.get("answers", [])}
+    answered = [a for a in data.get("answers", []) if str(a.get("answer") or "").strip()]
+    have = {str(a.get("about", "")).strip() for a in answered}
     new = [q for q in unclear if q.strip() and q.strip() not in have]
-    data.setdefault("answers", []).extend({"about": q, "answer": ""} for q in new)
+    data["answers"] = answered + [{"about": q, "answer": ""} for q in new]  # stale unanswered questions dropped
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return len(new)
 
 
-def run(args: argparse.Namespace, agent=None) -> Path:
+def run(args: argparse.Namespace, agent=None, translator=None) -> Path:
     out_dir = Path(args.out_dir)
     aligned = json.loads((out_dir / "aligned.json").read_text(encoding="utf-8"))
     vpath = out_dir / "visual.json"
@@ -288,19 +479,38 @@ def run(args: argparse.Namespace, agent=None) -> Path:
         model_id = DEFAULT_GEMINI_MODEL
     if provider == "ollama" and model_id == DEFAULT_MODEL:
         model_id = DEFAULT_OLLAMA_MODEL
-    agent = agent or make_agent(model_id, args.region, args.temperature, provider,
-                                getattr(args, "ollama_host", "http://localhost:11434"))
-    try:
-        result = agent(prompt, structured_output_model=Recipe)
-    except Exception as e:
-        if type(e).__name__ == "MaxTokensReachedException":
-            raise SystemExit("The model ran out of room before finishing the recipe (its output cap). "
-                             "Try again, or use a bigger model / Bedrock.") from e
-        raise
-    recipe: Recipe = result.structured_output
+    injected = agent is not None
+    agent_translator = (lambda a, *_: a) if injected else (
+        lambda a, m, ar, pr: make_translator(m, ar.region, pr, getattr(ar, "ollama_host", "http://localhost:11434")))
+    tries = [model_id] + ([m for m in GEMINI_MODELS if m != model_id] if provider == "gemini" and not injected else [])
+    for n, model_id in enumerate(tries):
+        if not injected:
+            agent = make_agent(model_id, args.region, args.temperature, provider,
+                               getattr(args, "ollama_host", "http://localhost:11434"))
+        try:
+            result = agent(prompt, structured_output_model=Recipe)
+            break
+        except Exception as e:
+            if type(e).__name__ == "MaxTokensReachedException":
+                raise SystemExit("The model ran out of room before finishing the recipe (its output cap). "
+                                 "Try again, or use a bigger model / Bedrock.") from e
+            if n + 1 < len(tries) and is_busy(e):
+                print(f"  {model_id} is busy ({str(e)[:80]}); trying {tries[n + 1]}")
+                continue
+            raise
+    recipe: Recipe = fix_until_clean(result.structured_output, agent, "en")
     (out_dir / "recipe.json").write_text(recipe.model_dump_json(indent=2), encoding="utf-8")
     (out_dir / "recipe.md").write_text(to_markdown(recipe), encoding="utf-8")
     print(f"Recipe: {recipe.title} - {len(recipe.ingredients)} ingredients, {len(recipe.steps)} steps -> {out_dir / 'recipe.md'}")
+    if not getattr(args, "no_hindi", False):
+        try:
+            translator = translator or agent_translator(agent, model_id, args, provider)
+            hindi = translate(recipe, translator)
+            (out_dir / "recipe_hi.json").write_text(hindi.model_dump_json(indent=2), encoding="utf-8")
+            (out_dir / "recipe_hi.md").write_text(to_markdown(hindi, "hi"), encoding="utf-8")
+            print(f"Hindi version: {hindi.title} -> {out_dir / 'recipe_hi.md'}")
+        except Exception as e:  # the English recipe is already saved; a failed translation shouldn't lose it
+            print(f"Hindi version not made: {type(e).__name__}: {str(e)[:300]}")
     if update_notes(npath, recipe.unclear):
         print(f"Open questions for her are in {npath}: fill in her answers and run again.")
     return out_dir
@@ -343,6 +553,7 @@ def main(argv=None) -> None:
                         "Strands agent if AWS is unavailable")
     p.add_argument("--ollama-host", default="http://localhost:11434", help="Ollama server address (with --provider ollama)")
     p.add_argument("--reference", default=None, help="text file with a published recipe for the same dish, to fill gaps")
+    p.add_argument("--no-hindi", action="store_true", help="skip the Hindi version (recipe_hi.json)")
     run(p.parse_args(argv))
 
 

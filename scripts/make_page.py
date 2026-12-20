@@ -174,7 +174,7 @@ def heat_html(visual: dict | None, duration: float | None, has_video: bool) -> s
     rows = "".join(f'<li><b>{escape(p["heat"])}</b> from {jump(p["start"], has_video) or mmss(p["start"])} '
                    f'to {mmss(p["end"])} <span class="muted">· read from the {escape(p["from"])}</span></li>'
                    for p in periods)
-    who = "an image model" if visual.get("source") in ("bedrock", "ollama") else "the person who filmed it"
+    who = "an image model" if visual.get("source") in ("bedrock", "ollama", "gemini") else "the person who filmed it"
     draft = ' <span class="tag filled">draft: check before use</span>' if "DRAFT" in str(visual.get("how", "")) else ""
     return (f'<section><h2>Heat <small>· she rarely says it; noted by {who} from the video</small>{draft}</h2>'
             f'<div class="bar">{bar}</div><div class="axis"><span>0:00</span><span>{mmss(end)}</span></div>'
@@ -231,6 +231,10 @@ def build(out_dir: Path, video: str | None = None) -> str:
         main = ('<section><h2>Recipe</h2><p class="empty">Not written yet: run the recipe step with a model '
                 '(Amazon Bedrock, or a local model through Ollama).</p></section>')
     legend = "".join(tag(k) for k in ("said", "gesture", "on_screen", "told_later", "filled_in"))
+    pdfs = [(f"cookbook_{l}.pdf", name) for l, name in (("en", "Cookbook (English, PDF)"), ("hi", "कुकबुक (हिंदी, PDF)"))
+            if (out_dir / f"cookbook_{l}.pdf").exists()]
+    if pdfs:
+        sub += " " + " · ".join(f'<a href="{p}" target="_blank">{escape(n)}</a>' for p, n in pdfs)
     player = ""
     if video:
         rel = os.path.relpath(video, out_dir).replace(os.sep, "/")

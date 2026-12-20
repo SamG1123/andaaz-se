@@ -9,7 +9,12 @@
   5. align    her vague amounts matched with what she said and what her hands showed
   6. recipe   the Strands agent writes the recipe: --provider ollama (local) or bedrock (AWS).
               Skipped, with the reason, if the model isn't there.
-  7. page     index.html: open it in a browser
+  7. cookbook cookbook_en.pdf and cookbook_hi.pdf: the recipe as a cookbook page, one language each
+  8. page     index.html: open it in a browser
+
+Any video: with a Gemini key in .env (GEMINI_API_KEY), the defaults read the stove frames and write the recipe
+with Gemini, so nothing needs filling in by hand. Without one, it runs locally (Ollama) and leaves visual.json
+for you. Her vague amounts are matched for Hindi speech; --language sets the spoken language.
 
 Steps whose output already exists are not run again, so you can stop and go on later, or fill
 visual.json / notes.json and rerun: only align, recipe and page run again. --redo STEP reruns one.
@@ -32,6 +37,7 @@ from pathlib import Path
 
 import align
 import hand_landmarks
+import make_cookbook
 import make_page
 import make_recipe
 import prep_video
@@ -39,7 +45,7 @@ import transcribe_clip
 import transcribe_local
 import watch_stove
 
-STEPS = ["prep", "words", "hands", "stove", "align", "recipe", "page"]
+STEPS = ["prep", "words", "hands", "stove", "align", "recipe", "cookbook", "page"]
 
 
 def ollama_models(host: str) -> list[str] | None:
@@ -76,7 +82,7 @@ def recipe_ready(args) -> tuple[bool, str]:
 def default_steps() -> dict:
     return {"prep": prep_video.run, "words_local": transcribe_local.run, "words_aws": transcribe_clip.run,
             "hands": hand_landmarks.run, "stove": watch_stove.run, "align": align.run,
-            "recipe": make_recipe.run, "page": make_page.run}
+            "recipe": make_recipe.run, "cookbook": make_cookbook.run, "page": make_page.run}
 
 
 def run(args: argparse.Namespace, steps: dict | None = None) -> Path:
@@ -111,7 +117,8 @@ def run(args: argparse.Namespace, steps: dict | None = None) -> Path:
                                                   no_extract=False, poll=5.0, timeout=1800.0)))
     else:
         step("words", f"faster-whisper {args.whisper} (local)", out / "words.json",
-             lambda: steps["words_local"](Namespace(video=str(steady), out=str(out), model=args.whisper)))
+             lambda: steps["words_local"](Namespace(video=str(steady), out=str(out), model=args.whisper,
+                                                    language=args.language)))
     step("hands", "finding her hands", out / "hands.jsonl",
          lambda: steps["hands"](Namespace(video=str(steady), model=str(hand_landmarks.DEFAULT_MODEL), out=str(out),
                                           stride=2, num_hands=2, min_conf=0.5, preview=False)))
@@ -132,6 +139,12 @@ def run(args: argparse.Namespace, steps: dict | None = None) -> Path:
                                                ollama_host=args.ollama_host, reference=args.reference)))
     else:
         print(f"[recipe] skipped: {why}")
+    if (out / "recipe.json").exists():
+        try:
+            step("cookbook", "printing the cookbook pages (English and Hindi PDFs)", None,
+                 lambda: steps["cookbook"](Namespace(out_dir=str(out), video=str(steady))))
+        except SystemExit as e:
+            print(f"[cookbook] skipped: {e}")
     step("page", "building the results page", None,
          lambda: steps["page"](Namespace(out_dir=str(out), video=str(steady))))
     print(f"\nOpen {(out / 'index.html').resolve()} in a browser.")
@@ -151,12 +164,14 @@ def main(argv=None) -> None:
                    help="local (faster-whisper, default) or aws (Amazon Transcribe; needs --bucket)")
     p.add_argument("--bucket", default=None, help="S3 bucket, for --transcribe aws")
     p.add_argument("--whisper", default="medium", help="faster-whisper model: small, medium (default) or large-v3")
-    p.add_argument("--vision", choices=["none", "bedrock", "ollama"], default="none",
-                   help="image model to read the stove frames (default none: you fill visual.json)")
-    p.add_argument("--provider", choices=["ollama", "gemini", "bedrock"], default="ollama",
-                   help="model for the recipe: ollama (local, default), gemini (Google; key in .env) or bedrock (AWS)")
+    p.add_argument("--language", default="hi", help="spoken language for the transcript: hi (default), en, ... or auto")
+    p.add_argument("--vision", choices=["auto", "none", "gemini", "bedrock", "ollama"], default="auto",
+                   help="image model to read the stove frames. auto (default): gemini if there is a key, else none "
+                        "(you fill visual.json)")
+    p.add_argument("--provider", choices=["auto", "gemini", "ollama", "bedrock"], default="auto",
+                   help="model for the recipe. auto (default): gemini if there is a key in .env, else ollama (local)")
     p.add_argument("--model", default=None,
-                   help="recipe model id (default qwen2.5:3b on Ollama, gemini-3.5-flash on Gemini, Nova Lite on Bedrock)")
+                   help="recipe model id (default qwen2.5:3b on Ollama, gemini-3.5-flash-lite on Gemini, Nova Lite on Bedrock)")
     p.add_argument("--ollama-host", default="http://localhost:11434")
     p.add_argument("--region", default=None, help="AWS region, for the AWS options")
     p.add_argument("--reference", default=None, help="a published recipe for the same dish, to fill gaps")
@@ -165,6 +180,12 @@ def main(argv=None) -> None:
     p.add_argument("--knob-at", type=float, default=None, help="the second the knob box was read at")
     p.add_argument("--redo", action="append", choices=STEPS + ["all"], help="run a finished step again")
     args = p.parse_args(argv)
+    has_key = bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
+    if args.provider == "auto":
+        args.provider = "gemini" if has_key else "ollama"
+    if args.vision == "auto":
+        args.vision = "gemini" if has_key else "none"
+    print(f"Recipe model: {args.provider}. Stove frames read by: {args.vision if args.vision != 'none' else 'you'}.")
     if args.transcribe == "aws" and not args.bucket:
         p.error("--transcribe aws needs --bucket")
     if args.provider in ("bedrock", "gemini") and args.model is None:
