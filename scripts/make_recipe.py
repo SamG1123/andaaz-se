@@ -302,7 +302,7 @@ def problems(r: Recipe, lang: str = "en") -> list[str]:
                 out.append(f"{i.name}: '{i.amount}' from a hand reading makes no sense for a spice. Fill a typical "
                            f"amount (source filled_in) and ask her.")
             amount = i.amount.lower().strip()
-            if i.source in ("said", "unknown", "gesture") and not re.search(r"\d", amount) and any(
+            if i.source != "told_later" and not re.search(r"\d", amount) and any(
                     amount == v or amount.startswith(v + " ") or amount.startswith(v + ",") for v in VAGUE_AMOUNTS):
                 out.append(f"{i.name}: '{i.amount}' is not an amount a beginner can measure. Fill a typical amount "
                            f"from the reference recipe or common practice, keep her words after it (e.g. 'about "
@@ -324,8 +324,10 @@ def times_as_mmss(text: str) -> str:
 
 def tidy(r: Recipe) -> Recipe:
     r.unclear = [times_as_mmss(u) for u in r.unclear]
-    for st in r.steps:
-        st.filled_note = times_as_mmss(st.filled_note) if st.filled_note else st.filled_note
+    for i in r.ingredients:  # the label says it already: "about 5 cloves (filled in)" -> "about 5 cloves"
+        i.amount = re.sub(r"\s*\((?:filled in|filled-in|अंदाज़ से)\)", "", i.amount).strip()
+    for item in [*r.ingredients, *r.steps]:
+        item.filled_note = times_as_mmss(item.filled_note) if item.filled_note else item.filled_note
     return r
 
 

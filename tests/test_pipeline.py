@@ -1126,3 +1126,17 @@ def test_notes_keep_answers_and_drop_stale_questions(tmp_path):
     make_recipe.update_notes(n, ["Water?", "Oil?"])
     got = {a["about"]: a["answer"] for a in json.loads(n.read_text(encoding="utf-8"))["answers"]}
     assert got == {"Water?": "aadha glass", "Oil?": ""}
+
+
+def test_knob_read_as_off_while_things_go_in_becomes_unknown():
+    import watch_stove
+    notes = [{"t": 100.0, "heat": "off", "heat_from": "knob", "adding": "", "evidence": "bar flat"},
+             {"t": 104.0, "heat": "medium", "heat_from": "knob", "adding": "red powder"},
+             {"t": 300.0, "heat": "off", "heat_from": "knob", "adding": ""},           # filling cooling: a real off
+             {"t": 400.0, "heat": "off", "heat_from": "flame", "adding": "x"}]        # no flame seen: trust it
+    out = watch_stove.no_off_while_cooking([dict(n) for n in notes])
+    assert [n["heat"] for n in out] == ["unknown", "medium", "off", "off"]
+    assert out[0]["evidence"].startswith("read as off while cooking")
+    r = make_recipe.tidy(make_recipe.Recipe(title="x", ingredients=[{"name": "Garlic", "amount": "about 5 cloves (filled in)",
+                                                                     "source": "filled_in"}], steps=[]))
+    assert r.ingredients[0].amount == "about 5 cloves"

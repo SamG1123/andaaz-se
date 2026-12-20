@@ -66,7 +66,9 @@ For each frame, look at the stove, the pan and her hands. Answer with a JSON arr
  "add_how": "<if adding: how, e.g. 'pinch from fingers', 'one spoon', 'poured from a small bowl', 'handful'; else empty>",
  "evidence": "<what you saw that shows the heat, under 12 words>"}
 Judge heat from the flame size and colour, or a knob, dial or induction display if one shows. Use "unknown" when none
-of these can be seen, or a hand covers the knob. Describe added things by how they look; do not name an ingredient
+of these can be seen, or a hand covers the knob. Knobs differ between stoves: if you have no description of this one
+and cannot tell its marks, use "unknown" rather than guess. A stove is not "off" while food in the pan is frying,
+being stirred or having things added: if the knob seems to say off then, use "unknown". Describe added things by how they look; do not name an ingredient
 you cannot be sure of. Do not guess."""
 
 KNOB_PROMPT = """
@@ -328,6 +330,21 @@ def describe(frames: list[dict], out_dir: Path, client, model_id: str, batch: in
     return notes
 
 
+OFF_WHILE_COOKING_S = 10.0  # an "off" this close to something going into the pan is a misread knob
+
+
+def no_off_while_cooking(notes: list[dict]) -> list[dict]:
+    """An image model that doesn't know a stove's knob often reads it as off mid-cooking. A stove isn't off while
+    things are going into the pan, so such a reading becomes unknown (a real off, like letting a filling cool,
+    has nothing added around it)."""
+    adds = [n["t"] for n in notes if n.get("adding")]
+    for n in notes:
+        if n.get("heat") == "off" and n.get("heat_from") != "flame" and any(
+                abs(n["t"] - t) <= OFF_WHILE_COOKING_S for t in adds):
+            n["heat"], n["evidence"] = "unknown", f"read as off while cooking ({n.get('evidence', '')})".strip()
+    return notes
+
+
 def heat_periods(notes: list[dict]) -> list[dict]:
     """Turn spot readings into settings: each reading holds until a different one.
 
@@ -467,6 +484,8 @@ def run(args: argparse.Namespace, client=None) -> Path:
                 import boto3
                 client = boto3.Session(region_name=args.region).client("bedrock-runtime")
         notes = describe(frames, out_dir, client, model, knob=knob)
+        if not knob:  # with the knob described, trust the readings
+            notes = no_off_while_cooking(notes)
         data = {"source": provider if provider in ("ollama", "gemini") else "bedrock", "notes": notes}
         if knob:
             data["knob"] = knob
