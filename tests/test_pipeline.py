@@ -598,7 +598,7 @@ def test_make_recipe_ollama_provider_builds_local_agent(monkeypatch):
     monkeypatch.setattr(strands, "Agent", lambda **kw: kw)
     agent = make_recipe.make_agent("qwen2.5:7b", None, 0.2, "ollama", "http://localhost:11434")
     assert isinstance(agent["model"], FakeOllama) and seen["model_id"] == "qwen2.5:7b"
-    assert seen["options"]["num_ctx"] >= 8192 and seen["max_tokens"]  # 4096 cuts the prompt; no cap can loop
+    assert seen["options"]["num_ctx"] >= 8192 and seen["options"]["num_thread"] and seen["max_tokens"]  # 4096 cuts the prompt; no cap can loop
 
 
 # ---------- flame hidden but knob visible; things added without being named ----------
@@ -856,7 +856,7 @@ def test_run_local_runs_steps_skips_done_ones_and_explains_missing_model(tmp_pat
     video.write_bytes(b"v")
     out = tmp_path / "out"
     order = []
-    monkeypatch.setattr(run_local, "ollama_models", lambda host: ["qwen2.5:7b"])
+    monkeypatch.setattr(run_local, "ollama_models", lambda host: ["qwen2.5:3b"])
     run_local.run(local_args(video, out), steps=fake_local_steps(out, order))
     assert order == ["prep", "words", "hands", "stove", "align", "recipe", "page"]
     assert (out / "halwa_steady.mp4").exists()
@@ -869,7 +869,7 @@ def test_run_local_runs_steps_skips_done_ones_and_explains_missing_model(tmp_pat
     monkeypatch.setattr(run_local, "ollama_models", lambda host: ["llama3:8b"])
     run_local.run(local_args(video, out), steps=fake_local_steps(out, order))
     assert order == ["align", "page"]
-    assert "ollama pull qwen2.5:7b" in capsys.readouterr().out
+    assert "ollama pull qwen2.5:3b" in capsys.readouterr().out
     monkeypatch.setattr(run_local, "ollama_models", lambda host: None)
     assert "isn't running" in run_local.recipe_ready(local_args(video, out))[1]
     assert run_local.has_model(["qwen2.5:7b"], "qwen2.5:7b") and run_local.has_model(["llava:latest"], "llava")

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 from typing import Literal
@@ -33,8 +34,11 @@ from gestures import AMOUNTS, amount_for
 from watch_stove import heat_periods
 
 DEFAULT_MODEL = "amazon.nova-lite-v1:0"
-DEFAULT_OLLAMA_MODEL = "qwen2.5:7b"  # local fallback; needs tool calling
+DEFAULT_OLLAMA_MODEL = "qwen2.5:3b"  # local fallback; needs tool calling. 7b is better but too slow on a laptop CPU
 OLLAMA_CONTEXT = 20480  # tokens: system prompt + her words + the schema + the recipe it writes
+# Ollama spreads work over every core; on laptop chips with fast and slow cores that made writing 3-4x slower
+# than 8 threads (i5-1340P: 3 vs 11 tokens/s). Override with ANDAAZ_OLLAMA_THREADS.
+OLLAMA_THREADS = int(os.environ.get("ANDAAZ_OLLAMA_THREADS") or min(8, os.cpu_count() or 8))
 OLLAMA_MAX_OUTPUT = 7000  # tokens; a recipe with Hindi quotes runs 3,000-5,000. Stops a small model looping forever
 
 SYSTEM_PROMPT = """You turn an elder's spoken Hindi cooking video into a recipe a nervous beginner can follow.
@@ -206,7 +210,7 @@ def make_agent(model_id: str, region: str | None, temperature: float,
         # Ollama's default context is 4096 tokens and it silently drops the start of a longer prompt
         # (the rules). Her Hindi words are token-heavy, so give the whole prompt and the recipe room.
         model = OllamaModel(host=ollama_host, model_id=model_id, temperature=temperature,
-                            options={"num_ctx": OLLAMA_CONTEXT}, max_tokens=OLLAMA_MAX_OUTPUT, keep_alive="15m")
+                            options={"num_ctx": OLLAMA_CONTEXT, "num_thread": OLLAMA_THREADS}, max_tokens=OLLAMA_MAX_OUTPUT, keep_alive="15m")
     else:
         from strands.models import BedrockModel
         model = BedrockModel(model_id=model_id, region_name=region, temperature=temperature)

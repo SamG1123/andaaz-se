@@ -148,7 +148,7 @@ def main(argv=None) -> None:
                    help="image model to read the stove frames (default none: you fill visual.json)")
     p.add_argument("--provider", choices=["ollama", "bedrock"], default="ollama",
                    help="model for the recipe: ollama (local, default) or bedrock (AWS)")
-    p.add_argument("--model", default=None, help="recipe model id (default qwen2.5:7b on Ollama, Nova Lite on Bedrock)")
+    p.add_argument("--model", default=None, help="recipe model id (default qwen2.5:3b on Ollama, Nova Lite on Bedrock)")
     p.add_argument("--ollama-host", default="http://localhost:11434")
     p.add_argument("--region", default=None, help="AWS region, for the AWS options")
     p.add_argument("--reference", default=None, help="a published recipe for the same dish, to fill gaps")

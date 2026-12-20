@@ -10,14 +10,14 @@ python scripts/run_local.py data/my_recording.mp4
 
 It makes a 720p copy, writes her Hindi words (faster-whisper), finds her hands (MediaPipe), picks stove frames,
 matches her vague amounts with what she said and showed, has the **Strands Agents** recipe agent write the recipe
-through a local model (Ollama, `qwen2.5:7b`), and builds `out/my_recording/index.html`: open it in a browser.
+through a local model (Ollama, `qwen2.5:3b`), and builds `out/my_recording/index.html`: open it in a browser.
 Every time on that page plays the video from that moment.
 
 - Steps already done are skipped, so after filling `visual.json` (heat) or `notes.json` (her answers) just run it again.
 - No model yet? The recipe step is skipped with the reason, and the page still shows her words, her hands and the heat.
 - `--stabilize` steadies a shaky video first (slow). `--provider bedrock`, `--vision bedrock` and `--transcribe aws --bucket ...` use AWS instead.
 - Works on any Hindi cooking video. Per stove, mark the knob once if the flame is hidden (see below). It works on a finished recording, not on live video.
-- Needs the [Ollama app](https://ollama.com) with `ollama pull qwen2.5:7b` (about 4.7 GB) for the recipe step.
+- Needs the [Ollama app](https://ollama.com) with `ollama pull qwen2.5:3b` (about 1.9 GB) for the recipe step. `--model qwen2.5:7b` writes better but is very slow without a GPU.
 
 ## Day 1: words and hands, each with timestamps
 
