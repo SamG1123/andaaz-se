@@ -1201,3 +1201,23 @@ def test_upload_page_shrinks_big_or_non_mp4_videos_first():
     import app
     assert 'accept="video/*"' in app.PAGE and "async function shrink(" in app.PAGE
     assert "f.size > SHRINK_OVER || f.type !== \"video/mp4\"" in app.PAGE
+
+
+def test_worker_key_mode_and_container_browser_flags(monkeypatch, tmp_path):
+    assert worker.upload_id("uploads/27893d7913c9.mp4") == "27893d7913c9"
+    assert worker.upload_id("results/27893d7913c9/recipe.json") is None
+    assert worker.upload_id("uploads/../x.mp4") is None
+    import make_cookbook
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        Path(cmd[-2].split("=", 1)[1]).write_bytes(b"%PDF")
+    html = tmp_path / "c.html"
+    html.write_text("<p>x</p>")
+    monkeypatch.setenv("ANDAAZ_NO_SANDBOX", "1")
+    make_cookbook.print_pdf(html, tmp_path / "c.pdf", "chrome", run=fake_run)
+    assert "--no-sandbox" in calls[0]
+    monkeypatch.delenv("ANDAAZ_NO_SANDBOX")
+    make_cookbook.print_pdf(html, tmp_path / "c.pdf", "chrome", run=fake_run)
+    assert "--no-sandbox" not in calls[1]

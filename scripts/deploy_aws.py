@@ -6,15 +6,21 @@ key are kept in .env (git-ignored) as ANDAAZ_BUCKET and ANDAAZ_UPLOAD_KEY, so la
 
   python scripts/deploy_aws.py                 # create or update everything, print the page link
   python scripts/deploy_aws.py --region us-east-1
+  python scripts/deploy_aws.py --worker        # also run the worker on AWS Fargate, one container per upload
 
-Then run the worker on this machine: python scripts/worker.py --bucket <the bucket it printed>
+Without --worker, run the worker on this machine: python scripts/worker.py --bucket <the bucket it printed>
+With --worker, every upload starts a Fargate container (S3 -> EventBridge -> ECS), so the page works from a phone
+with no computer on. Needs Docker here to build the image.
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import io
 import json
+import os
 import secrets
+import subprocess
 import sys
 import time
 import zipfile
@@ -26,6 +32,12 @@ import make_recipe  # noqa: E402  (load_env)
 
 FUNCTION = "andaaz-se-page"
 ROLE = "andaaz-se-page-role"
+NAME = "andaaz-se"                        # VPC, cluster, repository
+WORKER = "andaaz-se-worker"               # task family and container name
+EXEC_ROLE, TASK_ROLE, EVENTS_ROLE = "andaaz-se-worker-exec", "andaaz-se-worker-task", "andaaz-se-events"
+LOG_GROUP = "/ecs/andaaz-se-worker"
+ECS_TRUST = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "ecs-tasks.amazonaws.com"},
+                                                     "Action": "sts:AssumeRole"}]}
 ENV_FILE = ROOT / ".env"
 
 
@@ -126,12 +138,164 @@ def set_cors(s3, bucket: str, page_url: str) -> None:
         {"AllowedOrigins": [page_url.rstrip("/")], "AllowedMethods": ["POST"], "AllowedHeaders": ["*"]}]})
 
 
+# ---------- the worker on Fargate ----------
+
+def ensure_network(ec2) -> tuple[str, str]:
+    """A small VPC with one public subnet, so the container can reach S3, Transcribe, Bedrock and ECR.
+    Nothing can connect in: the security group has no inbound rules. All of this is free."""
+    tag = [{"Key": "Name", "Value": NAME}]
+    vpcs = ec2.describe_vpcs(Filters=[{"Name": "tag:Name", "Values": [NAME]}])["Vpcs"]
+    if vpcs:
+        vpc = vpcs[0]["VpcId"]
+    else:
+        vpc = ec2.create_vpc(CidrBlock="10.20.0.0/16", TagSpecifications=[{"ResourceType": "vpc", "Tags": tag}])["Vpc"]["VpcId"]
+        ec2.get_waiter("vpc_available").wait(VpcIds=[vpc])
+        print(f"Created VPC {vpc}")
+    igws = ec2.describe_internet_gateways(Filters=[{"Name": "attachment.vpc-id", "Values": [vpc]}])["InternetGateways"]
+    if igws:
+        igw = igws[0]["InternetGatewayId"]
+    else:
+        igw = ec2.create_internet_gateway(TagSpecifications=[{"ResourceType": "internet-gateway", "Tags": tag}])[
+            "InternetGateway"]["InternetGatewayId"]
+        ec2.attach_internet_gateway(InternetGatewayId=igw, VpcId=vpc)
+    subnets = ec2.describe_subnets(Filters=[{"Name": "vpc-id", "Values": [vpc]}])["Subnets"]
+    if subnets:
+        subnet = subnets[0]["SubnetId"]
+    else:
+        zone = ec2.describe_availability_zones(Filters=[{"Name": "state", "Values": ["available"]}])[
+            "AvailabilityZones"][0]["ZoneName"]
+        subnet = ec2.create_subnet(VpcId=vpc, CidrBlock="10.20.1.0/24", AvailabilityZone=zone,
+                                   TagSpecifications=[{"ResourceType": "subnet", "Tags": tag}])["Subnet"]["SubnetId"]
+        ec2.modify_subnet_attribute(SubnetId=subnet, MapPublicIpOnLaunch={"Value": True})
+    tables = ec2.describe_route_tables(Filters=[{"Name": "vpc-id", "Values": [vpc]},
+                                                {"Name": "association.main", "Values": ["true"]}])["RouteTables"]
+    table = tables[0]
+    if not any(r.get("DestinationCidrBlock") == "0.0.0.0/0" for r in table["Routes"]):
+        ec2.create_route(RouteTableId=table["RouteTableId"], DestinationCidrBlock="0.0.0.0/0", GatewayId=igw)
+    groups = ec2.describe_security_groups(Filters=[{"Name": "vpc-id", "Values": [vpc]},
+                                                   {"Name": "group-name", "Values": [WORKER]}])["SecurityGroups"]
+    group = groups[0]["GroupId"] if groups else ec2.create_security_group(
+        GroupName=WORKER, Description="Andaaz Se worker: outbound only", VpcId=vpc)["GroupId"]
+    return subnet, group
+
+
+def ensure_role_with(iam, name: str, trust: dict, managed: list[str], inline: dict | None) -> str:
+    try:
+        arn = iam.get_role(RoleName=name)["Role"]["Arn"]
+        iam.update_assume_role_policy(RoleName=name, PolicyDocument=json.dumps(trust))
+    except iam.exceptions.NoSuchEntityException:
+        arn = iam.create_role(RoleName=name, AssumeRolePolicyDocument=json.dumps(trust))["Role"]["Arn"]
+        print(f"Created role {name}")
+    for m in managed:
+        iam.attach_role_policy(RoleName=name, PolicyArn=m)
+    if inline:
+        iam.put_role_policy(RoleName=name, PolicyName=f"{name}-policy", PolicyDocument=json.dumps(inline))
+    return arn
+
+
+def worker_roles(iam, bucket: str, region: str, account: str) -> tuple[str, str, str]:
+    execution = ensure_role_with(iam, EXEC_ROLE, ECS_TRUST,
+                                 ["arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"],
+                                 {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "logs:CreateLogGroup",
+                                                                          "Resource": "*"}]})
+    # What the pipeline itself may do: this bucket, Transcribe, and the Nova models.
+    task = ensure_role_with(iam, TASK_ROLE, ECS_TRUST, [], {"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"], "Resource": f"arn:aws:s3:::{bucket}/*"},
+        {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": f"arn:aws:s3:::{bucket}"},
+        {"Effect": "Allow", "Action": ["transcribe:StartTranscriptionJob", "transcribe:GetTranscriptionJob"],
+         "Resource": "*"},
+        # The "us." inference profiles send each call to a US region with capacity, so allow the models there too.
+        {"Effect": "Allow", "Action": ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"],
+         "Resource": [f"arn:aws:bedrock:{region}:{account}:inference-profile/us.amazon.nova-*",
+                      "arn:aws:bedrock:us-*::foundation-model/amazon.nova-*",
+                      f"arn:aws:bedrock:{region}:{account}:inference-profile/us.anthropic.claude-haiku-4-5*",
+                      "arn:aws:bedrock:us-*::foundation-model/anthropic.claude-haiku-4-5*"]}]})
+    events_trust = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "events.amazonaws.com"},
+                                                            "Action": "sts:AssumeRole"}]}
+    events = ensure_role_with(iam, EVENTS_ROLE, events_trust, [], {"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Action": "ecs:RunTask",
+         "Resource": f"arn:aws:ecs:{region}:{account}:task-definition/{WORKER}:*"},
+        {"Effect": "Allow", "Action": "iam:PassRole", "Resource": [execution, task]}]})
+    return execution, task, events
+
+
+def push_image(ecr, region: str, run=subprocess.run) -> str:
+    """Build the worker image with Docker and push it; returns the image by digest."""
+    try:
+        repo = ecr.describe_repositories(repositoryNames=[WORKER])["repositories"][0]
+    except ecr.exceptions.RepositoryNotFoundException:
+        repo = ecr.create_repository(repositoryName=WORKER, imageScanningConfiguration={"scanOnPush": False})["repository"]
+        print(f"Created repository {WORKER}")
+    # Storage is billed per GB-month: keep only the two newest images.
+    ecr.put_lifecycle_policy(repositoryName=WORKER, lifecyclePolicyText=json.dumps({"rules": [{
+        "rulePriority": 1, "description": "keep the two newest images",
+        "selection": {"tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 2},
+        "action": {"type": "expire"}}]}))
+    uri = repo["repositoryUri"]
+    token = ecr.get_authorization_token()["authorizationData"][0]
+    user, password = base64.b64decode(token["authorizationToken"]).decode().split(":", 1)
+    run(["docker", "login", "--username", user, "--password-stdin", token["proxyEndpoint"]],
+        input=password, text=True, check=True, capture_output=True)
+    run(["docker", "build", "--platform", "linux/amd64", "-t", f"{uri}:latest", str(ROOT)], check=True)
+    run(["docker", "push", f"{uri}:latest"], check=True)
+    digest = ecr.describe_images(repositoryName=WORKER, imageIds=[{"imageTag": "latest"}])["imageDetails"][0]["imageDigest"]
+    return f"{uri}@{digest}"
+
+
+def ensure_worker(session, bucket: str, region: str, image: str | None = None, model: str | None = None) -> None:
+    model = model or os.environ.get("ANDAAZ_BEDROCK_MODEL") or "us.amazon.nova-2-lite-v1:0"
+    account = session.client("sts").get_caller_identity()["Account"]
+    subnet, group = ensure_network(session.client("ec2"))
+    execution, task, events_role = worker_roles(session.client("iam"), bucket, region, account)
+    logs = session.client("logs")
+    try:
+        logs.create_log_group(logGroupName=LOG_GROUP)
+    except logs.exceptions.ResourceAlreadyExistsException:
+        pass
+    logs.put_retention_policy(logGroupName=LOG_GROUP, retentionInDays=7)
+    image = image or push_image(session.client("ecr"), region)
+    ecs = session.client("ecs")
+    cluster = ecs.create_cluster(clusterName=NAME)["cluster"]["clusterArn"]  # returns the existing one if there
+    # 2 vCPU / 4 GB: hand tracking is the heavy part. Billed only while a video is being processed.
+    taskdef = ecs.register_task_definition(
+        family=WORKER, networkMode="awsvpc", requiresCompatibilities=["FARGATE"], cpu="2048", memory="4096",
+        runtimePlatform={"cpuArchitecture": "X86_64", "operatingSystemFamily": "LINUX"},
+        executionRoleArn=execution, taskRoleArn=task,
+        containerDefinitions=[{
+            "name": WORKER, "image": image, "essential": True,
+            "environment": [{"name": "AWS_REGION", "value": region}, {"name": "AWS_DEFAULT_REGION", "value": region},
+                            {"name": "ANDAAZ_BEDROCK_MODEL", "value": model}],
+            "logConfiguration": {"logDriver": "awslogs", "options": {
+                "awslogs-group": LOG_GROUP, "awslogs-region": region, "awslogs-stream-prefix": "worker"}}}],
+    )["taskDefinition"]["taskDefinitionArn"]
+    print(f"Registered {taskdef.rsplit('/', 1)[1]}")
+    # S3 tells EventBridge about new uploads; the rule starts one container per video.
+    session.client("s3").put_bucket_notification_configuration(
+        Bucket=bucket, NotificationConfiguration={"EventBridgeConfiguration": {}})
+    ev = session.client("events")
+    ev.put_rule(Name=f"{NAME}-upload", State="ENABLED", Description="Start the Andaaz Se worker for each upload",
+                EventPattern=json.dumps({"source": ["aws.s3"], "detail-type": ["Object Created"],
+                                         "detail": {"bucket": {"name": [bucket]},
+                                                    "object": {"key": [{"prefix": "uploads/"}]}}}))
+    command = ["python", "scripts/worker.py", "--bucket", bucket, "--region", region, "--key", "<key>"]
+    # EventBridge puts the uploaded key in place of "<key>" when it starts the container.
+    template = json.dumps({"containerOverrides": [{"name": WORKER, "command": command}]})
+    ev.put_targets(Rule=f"{NAME}-upload", Targets=[{
+        "Id": "worker", "Arn": cluster, "RoleArn": events_role,
+        "EcsParameters": {"TaskDefinitionArn": taskdef, "TaskCount": 1, "LaunchType": "FARGATE",
+                          "PlatformVersion": "LATEST",
+                          "NetworkConfiguration": {"awsvpcConfiguration": {
+                              "Subnets": [subnet], "SecurityGroups": [group], "AssignPublicIp": "ENABLED"}}},
+        "InputTransformer": {"InputPathsMap": {"key": "$.detail.object.key"}, "InputTemplate": template}}])
+    print(f"Uploads now start a Fargate container ({NAME} cluster); logs: CloudWatch {LOG_GROUP}")
+
+
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--region", default="us-east-1")
+    p.add_argument("--worker", action="store_true", help="also run the worker on Fargate (needs Docker here)")
     args = p.parse_args(argv)
     make_recipe.load_env(str(ENV_FILE))
-    import os
     import boto3
 
     session = boto3.Session(region_name=args.region)
@@ -145,10 +309,13 @@ def main(argv=None) -> None:
     role_arn = ensure_role(session.client("iam"), bucket)
     url = ensure_function(session.client("lambda"), role_arn, bucket, upload_key)
     set_cors(s3, bucket, url)
+    if args.worker:
+        ensure_worker(session, bucket, args.region)
     print(f"\nBucket:    {bucket}")
     print(f"Page:      {url}?key={upload_key}")
     print("The key is in .env (ANDAAZ_UPLOAD_KEY); anyone with the link can upload, so share it carefully.")
-    print(f"Worker:    python scripts/worker.py --bucket {bucket} --region {args.region}")
+    if not args.worker:
+        print(f"Worker:    python scripts/worker.py --bucket {bucket} --region {args.region}")
 
 
 if __name__ == "__main__":

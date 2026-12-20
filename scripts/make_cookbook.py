@@ -49,8 +49,8 @@ CSS = """
 * { box-sizing: border-box; }
 html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 body { margin: 0; color: #2a2119; font-size: 10.5pt; line-height: 1.5; }
-body.en { font-family: Georgia, "Times New Roman", serif; }
-body.hi { font-family: "Nirmala UI", "Noto Sans Devanagari", "Mangal", sans-serif; font-size: 10.5pt; line-height: 1.65; }
+body.en { font-family: Georgia, "Times New Roman", "Liberation Serif", serif; }
+body.hi { font-family: "Nirmala UI", "Noto Sans Devanagari", "Lohit Devanagari", "Mangal", sans-serif; font-size: 10.5pt; line-height: 1.65; }
 h1 { font-size: 26pt; line-height: 1.15; margin: 0 0 3mm; color: #7c2d12; font-weight: 700; }
 body.hi h1 { font-size: 24pt; }
 .rule { height: 2px; background: #c2410c; width: 28mm; margin: 0 0 5mm; }
@@ -169,7 +169,9 @@ def find_browser() -> str | None:
 def print_pdf(html_path: Path, pdf_path: Path, browser: str, run=subprocess.run) -> Path:
     if pdf_path.exists():
         pdf_path.unlink()
-    run([browser, "--headless=new", "--disable-gpu", "--no-pdf-header-footer", "--print-to-pdf-no-header",
+    # In a container the browser runs as root, where Chrome's sandbox can't start.
+    sandbox = ["--no-sandbox"] if os.environ.get("ANDAAZ_NO_SANDBOX") else []
+    run([browser, "--headless=new", "--disable-gpu", *sandbox, "--no-pdf-header-footer", "--print-to-pdf-no-header",
          f"--print-to-pdf={pdf_path.resolve()}", html_path.resolve().as_uri()],
         check=False, capture_output=True, timeout=180)
     if not pdf_path.exists():

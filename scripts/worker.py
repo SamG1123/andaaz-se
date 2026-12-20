@@ -16,11 +16,13 @@ and keeps results/<id>/status.json up to date, which the page polls.
 Example:
   python scripts/worker.py --bucket andaaz-se-<yourname> --region us-east-1
   python scripts/worker.py --bucket ... --once      # one pass, then exit
+  python scripts/worker.py --bucket ... --key uploads/<id>.mp4   # just this upload (how Fargate runs it)
 """
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import time
 import traceback
 from argparse import Namespace
@@ -50,6 +52,12 @@ def exists(s3, bucket: str, key: str) -> bool:
         return True
     except Exception:
         return False
+
+
+def upload_id(key: str) -> str | None:
+    """uploads/<id>.mp4 -> <id>; anything else (another folder, another file type) -> None."""
+    m = re.fullmatch(r"uploads/([0-9a-f]{12})\.mp4", key or "")
+    return m.group(1) if m else None
 
 
 def pending_uploads(s3, bucket: str) -> list[str]:
@@ -147,10 +155,17 @@ def main(argv=None) -> None:
     p.add_argument("--stabilize", action="store_true", help="steady shaky videos first (slow: about 4x the length)")
     p.add_argument("--every", type=float, default=10.0, help="seconds between checks")
     p.add_argument("--once", action="store_true")
+    p.add_argument("--key", help="process just this upload (uploads/<id>.mp4), then exit")
     args = p.parse_args(argv)
 
     import boto3
     s3 = boto3.Session(region_name=args.region).client("s3")
+    if args.key:
+        vid = upload_id(args.key)
+        if not vid:
+            raise SystemExit(f"not an upload key: {args.key}")
+        process(vid, args, s3)
+        return
     print(f"Watching s3://{args.bucket}/uploads/ (Ctrl+C to stop)")
     while True:
         for vid in pending_uploads(s3, args.bucket):

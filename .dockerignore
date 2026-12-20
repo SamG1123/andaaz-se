@@ -1,0 +1,6 @@
+*
+!Dockerfile
+!requirements-aws.txt
+!models/hand_landmarker.task
+!scripts/*.py
+!examples/

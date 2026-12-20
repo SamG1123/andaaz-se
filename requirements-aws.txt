@@ -1,0 +1,11 @@
+# What the worker needs on AWS (the container). No local models: Transcribe and Bedrock do that part.
+boto3>=1.34
+strands-agents>=1.0
+pydantic>=2
+numpy
+opencv-python-headless>=4.9
+# mediapipe is installed with --no-deps (its sounddevice and full OpenCV aren't used); these are what it needs
+# (matplotlib only because mediapipe imports its drawing helpers on import):
+absl-py
+flatbuffers
+matplotlib

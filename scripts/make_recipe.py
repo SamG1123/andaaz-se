@@ -34,8 +34,10 @@ from pydantic import BaseModel, Field
 from gestures import AMOUNTS, amount_for
 from watch_stove import heat_periods
 
-DEFAULT_MODEL = "amazon.nova-lite-v1:0"
-BEDROCK_MODELS = [DEFAULT_MODEL, "amazon.nova-pro-v1:0"]  # tried in turn when one is throttled
+# Nova 2 Lite through its US inference profile; Nova Lite (v1) garbled the long structured recipe.
+# ANDAAZ_BEDROCK_MODEL picks another (the Fargate task sets it), e.g. us.anthropic.claude-haiku-4-5-20251001-v1:0.
+DEFAULT_MODEL = os.environ.get("ANDAAZ_BEDROCK_MODEL") or "us.amazon.nova-2-lite-v1:0"
+BEDROCK_MODELS = [DEFAULT_MODEL, "us.amazon.nova-2-lite-v1:0", "us.amazon.nova-pro-v1:0"]  # tried in turn when busy
 # Cloud fallback while AWS is unavailable (key in GEMINI_API_KEY). Lite answers in seconds on the free tier;
 # when a model is overloaded or out of quota the next one is tried.
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.7-flash", "gemini-3.5-flash"]
@@ -45,7 +47,9 @@ DEFAULT_GEMINI_MODEL = GEMINI_MODELS[0]
 def is_busy(e: Exception) -> bool:
     """Overloaded or out of quota: worth trying another model, not a mistake in the request."""
     text = f"{type(e).__name__} {e}"
-    return any(k in text for k in ("Throttled", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "high demand", "429", "503"))
+    return any(k in text for k in ("Throttled", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "high demand", "429", "503",
+                                   # the model broke its own answer (Bedrock): another model may not
+                                   "modelStreamErrorException", "invalid sequence"))
 DEFAULT_OLLAMA_MODEL = "qwen2.5:3b"  # local fallback; needs tool calling. 7b is better but too slow on a laptop CPU
 OLLAMA_CONTEXT = 20480  # tokens: system prompt + her words + the schema + the recipe it writes
 # Ollama spreads work over every core; on laptop chips with fast and slow cores that made writing 3-4x slower
@@ -79,11 +83,19 @@ Rules:
   Give each step the setting in force at its time, with heat_source "on_screen". Before the first reading
   the heat is not known. Give heat only to steps cooked on the stove: leave it empty for grinding, kneading,
   resting, shaping or filling, even if the stove is on at that time.
-- Things she added without naming: list each as an ingredient with source "on_screen". Name it by how it
+- Things she added without naming: these are moments the camera saw something go in. First match each to what
+  she named: a sighting within about 30 seconds of an ingredient she named, and that fits it (yellow powder
+  near turmeric, green leaves near coriander), IS that ingredient: do not list it again. Sightings that fit
+  nothing in this dish (an egg in a vegetarian snack) are likely misreads: put them in unclear as a question,
+  not in the ingredients. List each remaining one as an ingredient with source "on_screen". Name it by how it
   looked, with your best guess after it, e.g. "yellow powder (looks like turmeric)"; the reference recipe can
-  help you guess. Never state the guess as fact. Amount: if her hand showed a gesture, call amount_for_gesture;
+  help you guess. Never state the guess as fact. Water and oil are measured in spoons, bowls or glasses, never
+  pinches. Amount: if her hand showed a gesture, call amount_for_gesture;
   otherwise use how she added it ("one spoon"), or "not known". Put it in the step at that time, and add a
   question to unclear naming the time, e.g. "At 2:15 she added a white powder: salt or sugar? How much?"
+- Hindi kitchen words: ajwain = carom seeds, hing = asafoetida, jeera = cumin, saunf = fennel, haldi = turmeric,
+  dhaniya = coriander, methi = fenugreek, atta = whole-wheat flour, maida = all-purpose flour, besan = gram flour,
+  moyan = oil rubbed into the flour.
 - Her later answers (notes.json): use them with source "told_later" (heat_source "told_later" for heat).
   They replace your guesses and fills for the same thing. Do not ask again what she already answered.
 - Gaps: when a beginner could not go on without a missing detail (an amount, a time, a heat level, a step she
@@ -285,6 +297,9 @@ def text_fields(r: Recipe):
         yield f"question {n}", u
 
 
+SAME_ADD_S = 20.0  # seconds
+
+
 def problems(r: Recipe, lang: str = "en") -> list[str]:
     """Rule breaks a model tends to make, found in code so they can be sent back to be fixed."""
     out = []
@@ -295,6 +310,17 @@ def problems(r: Recipe, lang: str = "en") -> list[str]:
             want = "English" if lang == "en" else "Hindi"
             out.append(f"{where} has {script}: {text!r}. Write it in {want} only.")
     if lang == "en":
+        # A sighting right next to something she named is usually that same thing, listed twice.
+        named = [i for i in r.ingredients if i.source in ("said", "gesture", "told_later") and i.at_seconds is not None]
+        for i in r.ingredients:
+            if i.source != "on_screen" or i.at_seconds is None:
+                continue
+            near = [n for n in named if abs(n.at_seconds - i.at_seconds) <= SAME_ADD_S]
+            if near:
+                out.append(f"{i.name} ({mmss(i.at_seconds)}, seen on video) is {abs(near[0].at_seconds - i.at_seconds):.0f}s "
+                           f"from {near[0].name}, which she named: it is almost certainly the same thing. Remove this "
+                           f"entry. If you truly think a second, different thing went in, move it to unclear as a "
+                           f"question instead.")
         asked = " ".join(r.unclear).lower()
         for i in r.ingredients:
             name = i.name.lower()
@@ -363,9 +389,15 @@ def make_translator(model_id: str, region: str | None, provider: str = "bedrock"
 def translate(recipe: Recipe, translator) -> Recipe:
     """The Hindi version: text from the translator, everything else (sources, times, heat, her words) from the
     English recipe, so a translation slip can't change what the recipe says or where it came from."""
-    result = translator("Translate this recipe into Hindi:\n" + recipe.model_dump_json(indent=1),
-                        structured_output_model=Recipe)
-    hi: Recipe = result.structured_output
+    hi = None
+    for _ in range(2):  # a model sometimes answers in text instead of the recipe form; ask once more
+        result = translator("Translate this recipe into Hindi:\n" + recipe.model_dump_json(indent=1),
+                            structured_output_model=Recipe)
+        hi = result.structured_output
+        if hi is not None:
+            break
+    if hi is None:
+        raise ValueError("the model gave no Hindi recipe")
     if len(hi.ingredients) == len(recipe.ingredients) and len(hi.steps) == len(recipe.steps):
         hi = fix_until_clean(hi, translator, "hi")
     if len(hi.ingredients) != len(recipe.ingredients) or len(hi.steps) != len(recipe.steps):
