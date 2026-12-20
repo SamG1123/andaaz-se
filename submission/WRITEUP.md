@@ -1,4 +1,4 @@
-# Andaaz Se: turning my mom's "itna sa" into a recipe anyone can follow
+# Andaaz Se: turning nani's "itna sa" into a recipe anyone can follow
 
 **Live:** https://7r6paqqhxhcno6m4eg67wzwnam0oayvo.lambda-url.us-east-1.on.aws/
 **Code:** https://github.com/SamG1123/andaaz-se
@@ -6,7 +6,7 @@
 
 ## About the project
 
-Every winter the same dishes come back at home: gajar ka halwa, sarson ka saag, and matar kachori once the fresh peas show up. And every winter I realise I can't make any of them without my mom standing next to me. She doesn't measure. It's "itna sa namak", "thoda sa hing", a pinch shown with her fingers, and the flame turned down without saying anything. I tried recording her on my phone once, but you can't really cook from a video where the amounts are hand gestures.
+Every winter the same dishes come back at home: gajar ka halwa, sarson ka saag, and matar kachori once the fresh peas show up. And every winter I realise I can't make any of them without my nani standing next to me. She doesn't measure. It's "itna sa namak", "thoda sa hing", a pinch shown with her fingers, and the flame turned down without saying anything. I tried recording her on my phone once, but you can't really cook from a video where the amounts are hand gestures.
 
 Andaaz Se ("by estimate") fixes that. You film her cooking and talking in Hindi like she normally does, upload the video from your phone, and about 15 minutes later you get:
 
@@ -17,7 +17,7 @@ Andaaz Se ("by estimate") fixes that. You film her cooking and talking in Hindi 
 - an **"Ask her about" list** for whatever it couldn't figure out, so you can call her and check
 - two **printable cookbook PDFs**
 
-It's for people like me: someone in a hostel or another city who wants to cook the food they grew up with, without calling home for every step. And it saves the recipe properly, which nobody in my family has ever done.
+It's for people like me: someone in a hostel or another city who wants to cook the family's winter food, and wants to save the recipe before it's only a memory.
 
 ## Tech stack and architecture
 

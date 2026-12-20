@@ -1,6 +1,6 @@
 # Andaaz Se (अंदाज़ से)
 
-My mom never measures anything. Ask her how much salt and she says "itna sa" and shows you with her fingers. Ask about the flame and she just turns the knob. So I built this: you upload a video of her cooking (talking in Hindi like she normally does) and you get back a recipe that a beginner can actually follow, in English and in Hindi.
+My nani never measures anything. Ask her how much salt and she says "itna sa" and shows you with her fingers. Ask about the flame and she just turns the knob. So I built this: you upload a video of her cooking (talking in Hindi like she normally does) and you get back a recipe that a beginner can actually follow, in English and in Hindi.
 
 Made for **WeMakeDevs Winter Hacks on AWS**.
 
@@ -77,7 +77,7 @@ python scripts/run_local.py recipe1.mp4
 
 It makes `out/recipe1/index.html` (open it in a browser) and the two PDFs. By default it uses faster-whisper for the speech. For the recipe it uses Gemini if there's a `GEMINI_API_KEY` in `.env`, otherwise a local Ollama model. Without a GPU, Ollama is pretty slow and the small models aren't great, so `--provider bedrock` or Gemini gives much better results. It skips steps that are already done, so re-running is quick.
 
-If the flame is hidden, add `--knob "how your knob turns"`. For example, my mom's stove: `--knob "counter-clockwise: right is off, top-right is low, top is high, left is medium"`.
+If the flame is hidden, add `--knob "how your knob turns"`. For example, my nani's stove: `--knob "counter-clockwise: right is off, top-right is low, top is high, left is medium"`.
 
 ## Tests
 
