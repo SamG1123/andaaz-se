@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 import urllib.request
@@ -58,6 +59,11 @@ def recipe_ready(args) -> tuple[bool, str]:
     """Can the recipe step run? (yes/no, and the reason when not)."""
     if args.provider == "bedrock":
         return True, ""
+    if args.provider == "gemini":
+        if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
+            return True, ""
+        return False, ("no Gemini key. Get one at aistudio.google.com, then put a line GEMINI_API_KEY=... "
+                       "in a file named .env in the project folder (it is git-ignored), and rerun.")
     model = args.model or make_recipe.DEFAULT_OLLAMA_MODEL
     names = ollama_models(args.ollama_host)
     if names is None:
@@ -136,6 +142,7 @@ def run(args: argparse.Namespace, steps: dict | None = None) -> Path:
 
 def main(argv=None) -> None:
     make_page.utf8_output()
+    make_recipe.load_env()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("video")
     p.add_argument("--out", default=None, help="output folder (default out/<video name>)")
@@ -146,9 +153,10 @@ def main(argv=None) -> None:
     p.add_argument("--whisper", default="medium", help="faster-whisper model: small, medium (default) or large-v3")
     p.add_argument("--vision", choices=["none", "bedrock", "ollama"], default="none",
                    help="image model to read the stove frames (default none: you fill visual.json)")
-    p.add_argument("--provider", choices=["ollama", "bedrock"], default="ollama",
-                   help="model for the recipe: ollama (local, default) or bedrock (AWS)")
-    p.add_argument("--model", default=None, help="recipe model id (default qwen2.5:3b on Ollama, Nova Lite on Bedrock)")
+    p.add_argument("--provider", choices=["ollama", "gemini", "bedrock"], default="ollama",
+                   help="model for the recipe: ollama (local, default), gemini (Google; key in .env) or bedrock (AWS)")
+    p.add_argument("--model", default=None,
+                   help="recipe model id (default qwen2.5:3b on Ollama, gemini-2.5-flash on Gemini, Nova Lite on Bedrock)")
     p.add_argument("--ollama-host", default="http://localhost:11434")
     p.add_argument("--region", default=None, help="AWS region, for the AWS options")
     p.add_argument("--reference", default=None, help="a published recipe for the same dish, to fill gaps")
@@ -159,8 +167,8 @@ def main(argv=None) -> None:
     args = p.parse_args(argv)
     if args.transcribe == "aws" and not args.bucket:
         p.error("--transcribe aws needs --bucket")
-    if args.provider == "bedrock" and args.model is None:
-        args.model = make_recipe.DEFAULT_MODEL
+    if args.provider in ("bedrock", "gemini") and args.model is None:
+        args.model = make_recipe.DEFAULT_MODEL  # make_recipe swaps in the Gemini default
     run(args)
 
 

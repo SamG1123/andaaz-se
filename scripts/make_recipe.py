@@ -34,6 +34,7 @@ from gestures import AMOUNTS, amount_for
 from watch_stove import heat_periods
 
 DEFAULT_MODEL = "amazon.nova-lite-v1:0"
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"  # cloud fallback while AWS is unavailable; key in GEMINI_API_KEY
 DEFAULT_OLLAMA_MODEL = "qwen2.5:3b"  # local fallback; needs tool calling. 7b is better but too slow on a laptop CPU
 OLLAMA_CONTEXT = 20480  # tokens: system prompt + her words + the schema + the recipe it writes
 # Ollama spreads work over every core; on laptop chips with fast and slow cores that made writing 3-4x slower
@@ -205,7 +206,10 @@ def make_agent(model_id: str, region: str | None, temperature: float,
     (fallback while AWS is unavailable); the default is Amazon Bedrock."""
     from strands import Agent, tool
 
-    if provider == "ollama":
+    if provider == "gemini":
+        from strands.models.gemini import GeminiModel
+        model = GeminiModel(model_id=model_id, params={"temperature": temperature})  # key from GEMINI_API_KEY
+    elif provider == "ollama":
         from strands.models.ollama import OllamaModel
         # Ollama's default context is 4096 tokens and it silently drops the start of a longer prompt
         # (the rules). Her Hindi words are token-heavy, so give the whole prompt and the recipe room.
@@ -275,6 +279,8 @@ def run(args: argparse.Namespace, agent=None) -> Path:
     (out_dir / "recipe_prompt.txt").write_text(prompt, encoding="utf-8")
     provider = getattr(args, "provider", "bedrock")
     model_id = args.model
+    if provider == "gemini" and model_id == DEFAULT_MODEL:
+        model_id = DEFAULT_GEMINI_MODEL
     if provider == "ollama" and model_id == DEFAULT_MODEL:
         model_id = DEFAULT_OLLAMA_MODEL
     agent = agent or make_agent(model_id, args.region, args.temperature, provider,
@@ -303,15 +309,33 @@ def utf8_output() -> None:
             stream.reconfigure(encoding="utf-8", errors="replace")
 
 
+def load_env(path: str | Path = ".env") -> None:
+    """Read KEY=VALUE lines from .env (git-ignored) into the environment, so API keys stay out of commands.
+    A variable already set in the environment wins."""
+    path = Path(path)
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key, value = key.removeprefix("export ").strip(), value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
 def main(argv=None) -> None:
     utf8_output()
+    load_env()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("out_dir", help="folder with aligned.json")
     p.add_argument("--model", default=DEFAULT_MODEL, help=f"Bedrock model id (default {DEFAULT_MODEL})")
     p.add_argument("--region", default=None, help="AWS region (default: your AWS config)")
     p.add_argument("--temperature", type=float, default=0.2)
-    p.add_argument("--provider", choices=["bedrock", "ollama"], default="bedrock",
-                   help="bedrock (default) or ollama: run the same Strands agent on a local model if AWS is unavailable")
+    p.add_argument("--provider", choices=["bedrock", "gemini", "ollama"], default="bedrock",
+                   help="bedrock (default); gemini (Google, key in GEMINI_API_KEY) or ollama (local) run the same "
+                        "Strands agent if AWS is unavailable")
     p.add_argument("--ollama-host", default="http://localhost:11434", help="Ollama server address (with --provider ollama)")
     p.add_argument("--reference", default=None, help="text file with a published recipe for the same dish, to fill gaps")
     run(p.parse_args(argv))

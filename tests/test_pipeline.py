@@ -906,3 +906,41 @@ def test_results_page_shows_recipe_sources_hands_heat_and_questions(tmp_path):
     assert 'data-t="66.0"' in html and '<video id="v" src="clip_steady.mp4#t=1"' in html
     empty = make_page.build(tmp_path / "nothing")
     assert "Not written yet" in empty
+
+
+# ---------- Gemini as the cloud fallback ----------
+
+def test_gemini_provider_builds_agent_and_needs_a_key(tmp_path, monkeypatch):
+    import strands
+    import strands.models.gemini as gm
+    seen = {}
+
+    class FakeGemini:
+        def __init__(self, **cfg):
+            seen.update(cfg)
+    monkeypatch.setattr(gm, "GeminiModel", FakeGemini)
+    monkeypatch.setattr(strands, "Agent", lambda **kw: kw)
+    agent = make_recipe.make_agent(make_recipe.DEFAULT_GEMINI_MODEL, None, 0.2, "gemini")
+    assert isinstance(agent["model"], FakeGemini) and seen["model_id"].startswith("gemini")
+    assert seen["params"]["temperature"] == 0.2
+
+    for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    args = local_args(tmp_path / "v.mp4", tmp_path, provider="gemini")
+    ok, why = run_local.recipe_ready(args)
+    assert not ok and "GEMINI_API_KEY" in why and ".env" in why
+    monkeypatch.setenv("GEMINI_API_KEY", "test")
+    assert run_local.recipe_ready(args) == (True, "")
+
+
+def test_load_env_reads_keys_without_overriding(tmp_path, monkeypatch):
+    env = tmp_path / ".env"
+    env.write_text('# keys\nGEMINI_API_KEY="abc123"\nexport OTHER_KEY=x=y\nALREADY=file\n\nnot a line\n', encoding="utf-8")
+    for k in ("GEMINI_API_KEY", "OTHER_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("ALREADY", "shell")
+    make_recipe.load_env(env)
+    import os
+    assert os.environ["GEMINI_API_KEY"] == "abc123" and os.environ["OTHER_KEY"] == "x=y"
+    assert os.environ["ALREADY"] == "shell"
+    make_recipe.load_env(tmp_path / "missing.env")  # no file: nothing happens
