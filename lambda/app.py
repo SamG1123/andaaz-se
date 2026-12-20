@@ -153,7 +153,7 @@ def handler(event, context):
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Andaaz Se</title>
-<meta name="description" content="Turn a video of an elder cooking in Hindi into a recipe a beginner can follow, with her 'itna sa' turned into real amounts.">
+<meta name="description" content="Turn a video of someone cooking in Hindi into a recipe a beginner can follow, with her 'itna sa' turned into real amounts.">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Mukta:wght@400;500;700&family=Tiro+Devanagari+Hindi:ital@0;1&display=swap" rel="stylesheet">
 <style>
@@ -254,7 +254,7 @@ footer{border-top:1px solid var(--rule);margin-top:3.5rem;padding-top:1.25rem;fo
   <div class="name">Andaaz Se <span lang="hi">अंदाज़ से</span></div>
   <p class="said swap" id="said" lang="hi">इतना सा</p>
   <p class="means swap" id="means">means <u>about ½ teaspoon of salt</u></p>
-  <p class="lede">Upload a video of your nani or dadi cooking. You get back a recipe a beginner can follow, in English and in Hindi, with her guesswork turned into amounts and the flame written down at every step.</p>
+  <p class="lede">Upload a video of your mom, nani or dadi cooking. You get back a recipe a beginner can follow, in English and in Hindi, with her guesswork turned into amounts and the flame written down at every step.</p>
 </header>
 
 <section class="upload" aria-labelledby="up-h">
