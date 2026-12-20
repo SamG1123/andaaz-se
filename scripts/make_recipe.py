@@ -373,7 +373,7 @@ def times_as_mmss(text: str) -> str:
 def tidy(r: Recipe) -> Recipe:
     r.unclear = [times_as_mmss(u) for u in r.unclear]
     for i in r.ingredients:  # the label says it already: "about 5 cloves (filled in)" -> "about 5 cloves"
-        i.amount = re.sub(r"\s*\((?:filled in|filled-in|अंदाज़ से)\)", "", i.amount).strip()
+        i.amount = re.sub(r"\s*\((?:filled in|filled-in|अंदाज़ से)[^)]*\)", "", i.amount).strip()
     for item in [*r.ingredients, *r.steps]:
         item.filled_note = times_as_mmss(item.filled_note) if item.filled_note else item.filled_note
     return r
