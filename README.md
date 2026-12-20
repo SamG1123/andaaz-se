@@ -13,6 +13,8 @@ matches her vague amounts with what she said and showed, has the **Strands Agent
 through a local model (Ollama, `qwen2.5:3b`), and builds `out/my_recording/index.html`: open it in a browser.
 Every time on that page plays the video from that moment.
 
+- **Any video, nothing by hand:** with a Gemini key in `.env` (`GEMINI_API_KEY=...`, free from aistudio.google.com), the stove frames are read and the recipe written by Gemini through the same Strands agent. If the flame is hidden and the stove's knob is unusual, add `--knob "how it turns"` for exact heat.
+- **Cookbook PDFs:** `cookbook_en.pdf` and `cookbook_hi.pdf`, one language each, with a photo of the finished dish, grouped ingredients, numbered steps with the heat, and the amounts to check with her (printed with Chrome or Edge).
 - Steps already done are skipped, so after filling `visual.json` (heat) or `notes.json` (her answers) just run it again.
 - No model yet? The recipe step is skipped with the reason, and the page still shows her words, her hands and the heat.
 - `--provider gemini` writes the recipe with the same Strands agent on Google Gemini (free key from aistudio.google.com; put `GEMINI_API_KEY=...` in a `.env` file, which is git-ignored). Use it when there is no GPU and no AWS: only her words and the video notes are sent, never the video.
