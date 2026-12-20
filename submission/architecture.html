@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Andaaz Se architecture</title>
+<link href="https://fonts.googleapis.com/css2?family=Mukta:wght@400;500;700&family=Tiro+Devanagari+Hindi&display=swap" rel="stylesheet">
+<style>
+:root{--tile:#FBFCFE;--cobalt:#1E3F8F;--soft:#E8EDF8;--ink:#1A2238;--steel:#5B6478;--rule:#C9D1E3;--haldi:#E3A51B;--haldi-soft:#FBE7B0}
+*{box-sizing:border-box}
+body{margin:0;width:1920px;height:1080px;background:var(--tile);color:var(--ink);font:400 24px/1.35 "Mukta",sans-serif;padding:64px 80px;position:relative}
+h1{font:400 56px/1 "Tiro Devanagari Hindi",serif;color:var(--cobalt);margin:0 0 8px}
+.sub{color:var(--steel);font-size:26px;margin:0 0 48px}
+.box{position:absolute;background:#fff;border:2px solid var(--rule);border-radius:14px;padding:18px 22px}
+.box b{display:block;font-size:27px;color:var(--ink)}
+.box span{display:block;color:var(--steel);font-size:21px}
+.aws{border-color:var(--cobalt)}
+.aws b::after{content:"AWS";font-size:15px;font-weight:700;color:#fff;background:var(--cobalt);border-radius:6px;padding:2px 7px;margin-left:10px;vertical-align:4px}
+.oss b::after{content:"open source";font-size:15px;font-weight:700;color:var(--ink);background:var(--haldi-soft);border-radius:6px;padding:2px 7px;margin-left:10px;vertical-align:4px}
+.fargate{position:absolute;left:820px;top:250px;width:1020px;height:700px;border:3px dashed var(--cobalt);border-radius:22px;background:var(--soft)}
+.fargate>.label{position:absolute;left:28px;top:18px;font-weight:700;color:var(--cobalt);font-size:27px}
+.fargate>.label span{font-weight:400;color:var(--steel);font-size:21px;margin-left:8px}
+.step{position:absolute;left:28px;width:964px;display:grid;grid-template-columns:44px 1fr 1fr;gap:16px;align-items:center}
+.n{width:44px;height:44px;border-radius:50%;background:var(--cobalt);color:#fff;display:grid;place-items:center;font-weight:700}
+.step .box{position:static}
+svg{position:absolute;left:0;top:0;pointer-events:none}
+.note{position:absolute;left:80px;bottom:56px;color:var(--steel);font-size:22px}
+</style></head><body>
+<h1>Andaaz Se on AWS</h1>
+<p class="sub">One video in, a recipe in English and Hindi out. Nothing runs between videos.</p>
+
+<div class="box" style="left:80px;top:250px;width:300px"><b>Phone browser</b><span>Shrinks the video to 720p before upload (WebCodecs)</span></div>
+<div class="box aws" style="left:440px;top:250px;width:310px"><b>AWS Lambda</b><span>Serves the page and a signed upload form; reads results from S3</span></div>
+<div class="box aws" style="left:80px;top:520px;width:300px"><b>Amazon S3</b><span>uploads/ and results/, private, deleted after 7 days</span></div>
+<div class="box aws" style="left:440px;top:520px;width:310px"><b>Amazon EventBridge</b><span>"Object created" starts one container per video</span></div>
+<div class="box aws" style="left:440px;top:760px;width:310px"><b>Amazon ECR + CloudWatch</b><span>The worker's image and logs</span></div>
+
+<div class="fargate"><div class="label">AWS Fargate (ECS) worker<span>4 vCPU, one task per video, stops when done</span></div>
+  <div class="step" style="top:78px"><div class="n">1</div><div class="box oss"><b>ffmpeg</b><span>720p copy of the video</span></div><div class="box aws"><b>Amazon Transcribe</b><span>Her Hindi, with a time for every word</span></div></div>
+  <div class="step" style="top:205px"><div class="n">2</div><div class="box oss"><b>MediaPipe + OpenCV</b><span>Hand shape at each "itna sa"</span></div><div class="box aws"><b>Bedrock: Nova 2 Lite</b><span>Reads the flame or the knob from frames</span></div></div>
+  <div class="step" style="top:332px"><div class="n">3</div><div class="box"><b>Align</b><span>Her words + her hands + the heat</span></div><div class="box"><b>Source labels</b><span>said, hands, seen on video, filled in</span></div></div>
+  <div class="step" style="top:459px"><div class="n">4</div><div class="box oss"><b>Strands Agents</b><span>Writes, checks and fixes the recipe</span></div><div class="box aws"><b>Bedrock: Kimi K2.5</b><span>The model behind the agent</span></div></div>
+  <div class="step" style="top:586px"><div class="n">5</div><div class="box oss"><b>Headless Chromium</b><span>Cookbook PDFs, one per language</span></div><div class="box aws"><b>Amazon S3 results/</b><span>Recipe, PDFs, hand stills, status</span></div></div>
+</div>
+
+<svg width="1920" height="1080" viewBox="0 0 1920 1080">
+  <defs><marker id="a" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto"><path d="M0,0 L12,6 L0,12 z" fill="#1E3F8F"/></marker></defs>
+  <g stroke="#1E3F8F" stroke-width="3" fill="none" marker-end="url(#a)">
+    <path d="M380 300 H436"/>                      <!-- phone -> lambda -->
+    <path d="M230 390 V514"/>                      <!-- phone -> s3 upload -->
+    <path d="M380 590 H436"/>                      <!-- s3 -> eventbridge -->
+    <path d="M750 590 H814"/>                      <!-- eventbridge -> fargate -->
+  </g>
+</svg>
+<div class="note">Recipe model and vision model are one setting each. About $0.45 for a 13-minute video: Transcribe $0.31, Bedrock $0.10, Fargate $0.04.</div>
+</body></html>
