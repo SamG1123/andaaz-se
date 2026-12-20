@@ -1258,3 +1258,33 @@ def test_spoons_of_spice_from_hands_and_missing_ingredients_are_flagged():
     assert "uses green chilli, but it is not in the ingredients" in found
     assert "salt" not in found
     assert not make_recipe.MANY_SPOONS.search("1/2 spoon") and not make_recipe.MANY_SPOONS.search("1.5 tsp")
+
+
+def test_knob_box_from_the_model_is_padded_and_checked():
+    import watch_stove
+    box = watch_stove.parse_knob_box('{"found": true, "box": [600, 700, 700, 850]}', 1280, 720)
+    x, y, w, h = box
+    assert x < 768 and y < 504 and x + w > 896 and y + h > 612          # padded around 768-896 x 504-612
+    assert watch_stove.parse_knob_box('{"found": false}', 1280, 720) is None
+    assert watch_stove.parse_knob_box('{"found": true, "box": [0, 0, 0, 0]}', 1280, 720) is None
+    assert watch_stove.parse_knob_box('{"found": true, "box": [100, 100, 600, 600]}', 1280, 720) is None  # a burner
+    assert watch_stove.parse_knob_box("I can't see it", 1280, 720) is None
+
+
+def test_auto_knob_saves_a_close_up_where_the_knob_is_found(tmp_path, monkeypatch):
+    import numpy as np
+    import watch_stove
+    (tmp_path / "frames").mkdir()
+    frames = [{"t": 1.0, "file": "frames/t_000010.jpg"}, {"t": 2.0, "file": "frames/t_000020.jpg"}]
+    monkeypatch.setattr(watch_stove, "frame_at", lambda video, t: np.full((720, 1280, 3), 128, np.uint8))
+
+    class Client:
+        def converse(self, modelId, messages, inferenceConfig):
+            seen = "found\": true, \"box\": [600, 700, 700, 850]" if len(calls) % 2 == 0 else "found\": false"
+            calls.append(modelId)
+            return {"output": {"message": {"content": [{"text": "{\"" + seen + "}"}]}}}
+    calls = []
+    found = watch_stove.auto_knob_crops("v.mp4", frames, tmp_path, Client(), "qwen.qwen3-vl-235b-a22b", "right = off",
+                                        workers=1)
+    assert found == 1 and calls == ["qwen.qwen3-vl-235b-a22b"] * 2
+    assert (tmp_path / frames[0]["knob_file"]).exists() and "knob_file" not in frames[1]

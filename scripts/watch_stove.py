@@ -239,6 +239,75 @@ def pick_frames(video: str, frames_dir: Path, every: float, min_sharp: float, wi
     return picked
 
 
+# ---------- finding the knob automatically ----------
+
+# Qwen3-VL boxed the knob correctly and said "not found" when a plate hid it; Nova 2 Lite boxed burners instead.
+LOCATE_MODEL = os.environ.get("ANDAAZ_LOCATE_MODEL") or "qwen.qwen3-vl-235b-a22b"
+LOCATE_PROMPT = """This is a frame from a home cooking video. Find the control knob of the gas burner that the
+food is cooking on. {knob}
+Reply with JSON only: {{"found": true or false, "box": [x1, y1, x2, y2]}} where the box tightly encloses that one knob,
+in coordinates from 0 to 1000 relative to the image width and height. If the knob is hidden or out of the picture,
+reply {{"found": false}}."""
+LOCATE_PAD = 0.6         # the close-up shows the knob with some stove around it, so the pointer reads against it
+LOCATE_MAX_AREA = 0.06   # a "knob" box bigger than this share of the frame is a burner or a pan: rejected
+
+
+def parse_knob_box(text: str, width: int, height: int) -> tuple[int, int, int, int] | None:
+    """The model's 0-1000 box as padded pixels (x, y, w, h), or None if not found or not plausible."""
+    m = re.search(r"\{.*\}", text or "", re.S)
+    try:
+        data = json.loads(m.group(0)) if m else {}
+        x1, y1, x2, y2 = [float(v) for v in data.get("box") or []]
+    except (ValueError, TypeError):
+        return None
+    if data.get("found") is False or x2 <= x1 or y2 <= y1:
+        return None
+    if (x2 - x1) * (y2 - y1) / 1e6 > LOCATE_MAX_AREA:
+        return None
+    w, h = (x2 - x1) * width / 1000, (y2 - y1) * height / 1000
+    x, y = x1 * width / 1000 - w * LOCATE_PAD, y1 * height / 1000 - h * LOCATE_PAD
+    return int(x), int(y), int(w * (1 + 2 * LOCATE_PAD)), int(h * (1 + 2 * LOCATE_PAD))
+
+
+def locate_knob(client, model_id: str, frame, knob: str | None) -> tuple[int, int, int, int] | None:
+    import cv2
+    ok, jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    hint = f"The person who filmed it says: {knob}" if knob else ""
+    resp = client.converse(modelId=model_id, messages=[{"role": "user", "content": [
+        {"image": {"format": "jpeg", "source": {"bytes": jpg.tobytes()}}},
+        {"text": LOCATE_PROMPT.format(knob=hint)}]}], inferenceConfig={"temperature": 0.0, "maxTokens": 200})
+    text = "".join(b.get("text", "") for b in resp["output"]["message"]["content"])
+    return parse_knob_box(text, frame.shape[1], frame.shape[0])
+
+
+def auto_knob_crops(video: str, frames: list[dict], out_dir: Path, client, model_id: str, knob: str | None,
+                    workers: int = 8) -> int:
+    """Find the knob in every frame (the camera moves, she changes burners, hands cover it) and save a close-up
+    where it is found. Frames without one are read from the full picture, usually as unknown."""
+    import cv2
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(f):
+        try:
+            frame = frame_at(video, f["t"])
+            box = locate_knob(client, model_id, frame, knob)
+        except Exception as e:  # one bad call shouldn't lose the rest
+            print(f"  knob at {f['t']}s: {str(e)[:100]}")
+            return False
+        crop = crop_box(frame, box) if box else None
+        if crop is None:
+            return False
+        name = Path(f["file"]).stem + "_knob.jpg"
+        cv2.imwrite(str(out_dir / "frames" / name), crop, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        f["knob_file"], f["knob_box"] = f"frames/{name}", list(box)
+        return True
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        found = sum(pool.map(one, frames))
+    print(f"Found the knob in {found} of {len(frames)} frames ({model_id})")
+    return found
+
+
 def find_knob(video: str, out_dir: Path, at: float | None = None) -> Path:
     """Save one full-size frame with a labelled pixel grid, to read the knob's X,Y,W,H from."""
     import cv2
@@ -470,7 +539,6 @@ def run(args: argparse.Namespace, client=None) -> Path:
         print(f"Following the knob box from {knob_at}s through the video")
     frames = pick_frames(args.video, out_dir / "frames", args.every, args.min_sharp, knob_box=knob_box,
                          tracker=tracker)
-    (out_dir / "frames.json").write_text(json.dumps(frames, indent=2), encoding="utf-8")
     print(f"Kept {len(frames)} sharp frames in {out_dir / 'frames'}")
     visual = out_dir / "visual.json"
     if args.describe:
@@ -485,7 +553,13 @@ def run(args: argparse.Namespace, client=None) -> Path:
                 model = DEFAULT_GEMINI_VISION if model == DEFAULT_MODEL else model
             else:
                 import boto3
-                client = boto3.Session(region_name=args.region).client("bedrock-runtime")
+                from botocore.config import Config
+                client = boto3.Session(region_name=args.region).client(
+                    "bedrock-runtime", config=Config(max_pool_connections=16, read_timeout=300))
+        if getattr(args, "auto_knob", False) and not knob_box:
+            locate = LOCATE_MODEL if provider == "bedrock" else model
+            auto_knob_crops(args.video, frames, out_dir, client, locate, knob)
+        (out_dir / "frames.json").write_text(json.dumps(frames, indent=2), encoding="utf-8")
         notes = describe(frames, out_dir, client, model, knob=knob)
         if not knob:  # with the knob described, trust the readings
             notes = no_off_while_cooking(notes)
@@ -493,9 +567,11 @@ def run(args: argparse.Namespace, client=None) -> Path:
         if knob:
             data["knob"] = knob
     elif visual.exists():
+        (out_dir / "frames.json").write_text(json.dumps(frames, indent=2), encoding="utf-8")
         print(f"{visual} already exists; left it as it is.")
         return visual
     else:
+        (out_dir / "frames.json").write_text(json.dumps(frames, indent=2), encoding="utf-8")
         data = {"source": "you",
                 "how": "Fill heat (off, low, medium, high) only where it changes: each value holds until the "
                        "next one. Set heat_from to flame, knob or display. When she adds something without "
@@ -535,6 +611,8 @@ def main(argv=None) -> None:
                    help="bedrock (default, needs AWS) or ollama (local vision model)")
     p.add_argument("--ollama-host", default="http://localhost:11434")
     p.add_argument("--region", default=None)
+    p.add_argument("--auto-knob", action="store_true",
+                   help=f"find the knob in every frame ({LOCATE_MODEL}) and read it from a close-up")
     p.add_argument("--model", default=DEFAULT_MODEL,
                    help=f"model id (default {DEFAULT_MODEL}; with --provider ollama, {DEFAULT_OLLAMA_VISION})")
     p.add_argument("--knob", default=None, help='how the knob works, e.g. "off = up; high = quarter turn left; low = down"')

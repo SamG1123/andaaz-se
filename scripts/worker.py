@@ -117,7 +117,7 @@ def process(vid: str, args, s3, steps=None) -> None:
         status("watching the stove")
         steps["stove"](Namespace(video=str(video), out=str(work), every=3.0, min_sharp=40.0, describe=True,
                                  provider="bedrock", region=args.region, model=watch_stove.DEFAULT_MODEL,
-                                 knob=knob))
+                                 knob=knob, auto_knob=os.environ.get("ANDAAZ_AUTO_KNOB") == "1"))
         status("matching words and gestures")
         steps["align"](Namespace(out_dir=str(work), video=str(video), debug=False))
         status("writing the recipe in English and Hindi")
