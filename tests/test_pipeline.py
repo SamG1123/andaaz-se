@@ -1140,3 +1140,46 @@ def test_knob_read_as_off_while_things_go_in_becomes_unknown():
     r = make_recipe.tidy(make_recipe.Recipe(title="x", ingredients=[{"name": "Garlic", "amount": "about 5 cloves (filled in)",
                                                                      "source": "filled_in"}], steps=[]))
     assert r.ingredients[0].amount == "about 5 cloves"
+
+
+def test_worker_uploads_hindi_recipe_and_cookbook_pdfs(tmp_path):
+    s3 = FakeWorkerS3()
+    types, seen = {}, {}
+    real_upload = s3.upload_file
+
+    def upload_file(Filename, Bucket, Key, ExtraArgs=None):
+        types[Key.rsplit("/", 1)[1]] = (ExtraArgs or {}).get("ContentType")
+        real_upload(Filename, Bucket, Key, ExtraArgs)
+    s3.upload_file = upload_file
+    work = tmp_path / "aaaaaaaaaaaa"
+
+    def write(*names):
+        def f(ns):
+            seen.setdefault("ns", []).append(ns)
+            for n in names:
+                (work / n).write_text("{}")
+        return f
+    args = Namespace(bucket="b", region="us-east-1", work=str(tmp_path), model_path="m", bedrock_model="amazon.nova-lite-v1:0",
+                     language="auto", stabilize=False)
+    steps = {"prep": write(), "transcribe": write(), "hands": write(), "stove": write(), "align": write(),
+             "recipe": write("recipe.json", "recipe_hi.json"), "cookbook": write("cookbook_en.pdf", "cookbook_hi.pdf")}
+    worker.process("aaaaaaaaaaaa", args, s3, steps=steps)
+    assert types["cookbook_en.pdf"] == "application/pdf" and types["cookbook_hi.pdf"] == "application/pdf"
+    assert "recipe_hi.json" in types and json.loads(s3.store["results/aaaaaaaaaaaa/status.json"])["status"] == "done"
+    prep, transcribe, stove, recipe = seen["ns"][0], seen["ns"][1], seen["ns"][3], seen["ns"][5]
+    assert prep.no_stabilize is True and transcribe.language == "auto"
+    assert stove.provider == "bedrock" and recipe.provider == "bedrock"
+
+    def no_browser(ns):
+        raise SystemExit("Chrome or Edge is needed to print the cookbook PDFs")
+    s3b = FakeWorkerS3()
+    worker.process("aaaaaaaaaaaa", args, s3b, steps={**steps, "cookbook": no_browser})
+    status = json.loads(s3b.store["results/aaaaaaaaaaaa/status.json"])
+    assert status["status"] == "done" and "no cookbook PDFs" in status["note"]
+
+
+def test_transcribe_language_settings():
+    import transcribe_clip
+    assert transcribe_clip.language_settings("hi") == {"LanguageCode": "hi-IN"}
+    assert transcribe_clip.language_settings("hi-IN") == {"LanguageCode": "hi-IN"}
+    assert transcribe_clip.language_settings("auto")["IdentifyLanguage"] is True

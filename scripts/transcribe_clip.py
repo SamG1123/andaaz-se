@@ -58,6 +58,19 @@ def parse_transcribe_json(data: dict) -> tuple[list[dict], str]:
     return words, transcripts[0]["transcript"]
 
 
+SHORT_CODES = {"hi": "hi-IN", "en": "en-IN", "ta": "ta-IN", "te": "te-IN", "mr": "mr-IN", "bn": "bn-IN",
+               "gu": "gu-IN", "kn": "kn-IN", "ml": "ml-IN", "pa": "pa-IN"}
+AUTO_LANGUAGES = ["hi-IN", "en-IN", "en-US"]  # what Transcribe picks from with --language auto
+
+
+def language_settings(language: str | None) -> dict:
+    """Transcribe settings for a language: "hi" or "hi-IN" -> Hindi (India); "auto" -> let Transcribe detect it."""
+    language = (language or "hi-IN").strip()
+    if language == "auto":
+        return {"IdentifyLanguage": True, "LanguageOptions": AUTO_LANGUAGES}
+    return {"LanguageCode": SHORT_CODES.get(language, language)}
+
+
 def run(args: argparse.Namespace, s3=None, transcribe=None) -> Path:
     import boto3  # imported here so --help works without boto3
 
@@ -88,7 +101,7 @@ def run(args: argparse.Namespace, s3=None, transcribe=None) -> Path:
 
     job = {
         "TranscriptionJobName": job_name,
-        "LanguageCode": args.language,
+        **language_settings(args.language),
         "MediaFormat": fmt,
         "Media": {"MediaFileUri": f"s3://{args.bucket}/{input_key}"},
         "OutputBucketName": args.bucket,
@@ -139,7 +152,7 @@ def main(argv=None) -> None:
     p.add_argument("video", help="path to the cooking clip (mp4, mov, ...)")
     p.add_argument("--bucket", required=True, help="your S3 bucket name")
     p.add_argument("--region", default=None, help="AWS region (default: your AWS config, e.g. ap-south-1)")
-    p.add_argument("--language", default="hi-IN", help="Transcribe language code (default hi-IN)")
+    p.add_argument("--language", default="hi-IN", help="Transcribe language: hi-IN (default), hi, en, ... or auto")
     p.add_argument("--prefix", default="andaaz-se", help="S3 key prefix (default andaaz-se)")
     p.add_argument("--out", default=None, help="output folder (default out/<clip name>)")
     p.add_argument("--speakers", type=int, default=0, help="label up to N speakers (0 = off)")

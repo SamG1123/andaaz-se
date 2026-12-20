@@ -58,6 +58,19 @@ def hand_stills(bucket, vid):
     return out
 
 
+def cookbook_links(bucket, vid):
+    """Links (valid for an hour) to the cookbook PDFs the worker made, by language."""
+    out = {}
+    for lang in ("en", "hi"):
+        key = f"results/{vid}/cookbook_{lang}.pdf"
+        try:
+            s3().head_object(Bucket=bucket, Key=key)
+        except Exception:
+            continue
+        out[lang] = s3().generate_presigned_url("get_object", ExpiresIn=3600, Params={"Bucket": bucket, "Key": key})
+    return out
+
+
 def key_ok(event):
     want = os.environ.get("UPLOAD_KEY", "")
     if not want:
@@ -93,7 +106,9 @@ def handler(event, context):
         status = read_json(f"results/{vid}/status.json") or {"id": vid, "status": "waiting for the worker"}
         if status.get("status") == "done":
             status["recipe"] = read_json(f"results/{vid}/recipe.json")
+            status["recipe_hi"] = read_json(f"results/{vid}/recipe_hi.json")
             status["hands"] = hand_stills(bucket, vid)
+            status["pdfs"] = cookbook_links(bucket, vid)
         return respond(200, status)
 
     return respond(404, {"error": "not found"})
@@ -109,6 +124,8 @@ PAGE = """<!doctype html>
  button:disabled{opacity:.5} .her{color:#555;font-style:italic} .cue{color:#15803d} .tag{font-size:.8rem;color:#c2410c} .fill{font-size:.8rem;color:#6d28d9} .heat{color:#b91c1c}
  .hands{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:.8rem} .hands figure{margin:0}
  .hands img{width:100%;border-radius:8px} .hands figcaption{font-size:.9rem}
+ .langs button{background:#fff;color:#c2410c;border:1px solid #c2410c;margin-right:.4rem;padding:.35rem .8rem}
+ .langs button.on{background:#c2410c;color:#fff} .pdfs a{margin-right:1rem}
 </style></head><body>
 <h1>Andaaz Se</h1><p class="sub">Upload a video of an elder cooking in Hindi. Get a recipe a beginner can follow, with her "itna sa" turned into amounts.</p>
 <div class="box"><input type="file" id="file" accept="video/mp4"> <button id="go">Upload</button>
@@ -118,9 +135,20 @@ PAGE = """<!doctype html>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const key = new URLSearchParams(location.search).get("key") || "";
-const TAGS = {gesture: '<span class="tag">from her hands</span>', on_screen: '<span class="tag">seen on video, not said</span>',
-  told_later: '<span class="tag">she told us later</span>', filled_in: '<span class="fill">filled in, not from her</span>'};
-const HEAT = {on_screen: " (seen on video)", filled_in: " (filled in)", told_later: " (she told us later)", said: " (she said)"};
+// Each language is shown on its own: English never shows Hindi text, Hindi never shows English.
+const L = {
+  en: {ing: "Ingredients", steps: "Steps", tips: "Tips", ask: "Ask her about", hands: "Her hands", flame: "Flame",
+       watch: "Watch for", filled: "Filled in", pdf: "Cookbook PDF (English)", levels: {},
+       tags: {gesture: '<span class="tag">from her hands</span>', on_screen: '<span class="tag">seen on video, not said</span>',
+              told_later: '<span class="tag">she told us later</span>', filled_in: '<span class="fill">filled in, not from her</span>'},
+       heat: {on_screen: " (seen on video)", filled_in: " (filled in)", told_later: " (she told us later)", said: " (she said)"}},
+  hi: {ing: "सामग्री", steps: "विधि", tips: "सुझाव", ask: "उनसे पूछें", hands: "उनके हाथ", flame: "आँच",
+       watch: "ध्यान दें", filled: "अंदाज़ से", pdf: "कुकबुक पीडीएफ़ (हिंदी)",
+       levels: {off: "बंद", low: "धीमी", medium: "मध्यम", high: "तेज़"},
+       tags: {gesture: '<span class="tag">हाथ के इशारे से</span>', on_screen: '<span class="tag">वीडियो में दिखा, बोला नहीं</span>',
+              told_later: '<span class="tag">बाद में बताया</span>', filled_in: '<span class="fill">अंदाज़ से भरा, उनका नहीं</span>'},
+       heat: {on_screen: " (वीडियो में दिखा)", filled_in: " (अंदाज़ से)", told_later: " (बाद में बताया)", said: " (उन्होंने बताया)"}}};
+let last = null;
 const fail = text => { $("msg").textContent = text; $("go").disabled = false; };
 $("go").onclick = async () => {
   const f = $("file").files[0]; if (!f) { $("msg").textContent = "Pick an mp4 first."; return; }
@@ -146,23 +174,30 @@ async function poll(id, misses) {
     return setTimeout(() => poll(id, misses + 1), 5000);
   }
   $("msg").textContent = "Status: " + s.status + (s.error ? " - " + s.error : "");
-  if (s.status === "done" && s.recipe) return show(s.recipe, s.hands || []);
+  if (s.status === "done" && s.recipe) { last = s; return show("en"); }
   if (s.status !== "failed") setTimeout(() => poll(id, 0), 5000); else $("go").disabled = false;
 }
-function show(r, hands) {
+function show(lang) {
+  const t = L[lang], r = lang === "hi" && last.recipe_hi ? last.recipe_hi : last.recipe, pdfs = last.pdfs || {};
   $("go").disabled = false;
-  let h = `<div class="box"><h2>${esc(r.title)} ${r.title_hindi ? "(" + esc(r.title_hindi) + ")" : ""}</h2><h3>Ingredients</h3><ul>`;
-  for (const i of r.ingredients || []) h += `<li><b>${esc(i.name)}</b>: ${esc(i.amount)} ${TAGS[i.source] || ""}</li>`;
-  h += "</ul><h3>Steps</h3><ol>";
-  for (const s of r.steps || []) h += `<li>${esc(s.instruction)}${s.source !== "her_words" && TAGS[s.source] ? " " + TAGS[s.source] : ""}`
-    + (s.her_words ? `<br><span class="her">"${esc(s.her_words)}"</span>` : "")
-    + (s.heat ? `<br><span class="heat">Flame: ${esc(s.heat)}${HEAT[s.heat_source] || ""}</span>` : "")
-    + (s.cue ? `<br><span class="cue">Watch for: ${esc(s.cue)}</span>` : "")
-    + (s.filled_note ? `<br><span class="fill">Filled in: ${esc(s.filled_note)}</span>` : "") + "</li>";
+  let h = '<div class="langs">' + [["en", "English"], ["hi", "हिंदी"]].filter(([l]) => l === "en" || last.recipe_hi)
+    .map(([l, name]) => `<button class="${l === lang ? "on" : ""}" onclick="show('${l}')">${name}</button>`).join("") + "</div>";
+  h += `<div class="box" lang="${lang}"><h2>${esc(lang === "hi" ? (r.title_hindi || r.title) : r.title)}</h2>`;
+  if (pdfs[lang]) h += `<p class="pdfs"><a href="${esc(pdfs[lang])}" target="_blank">${t.pdf}</a></p>`;
+  h += `<h3>${t.ing}</h3><ul>`;
+  for (const i of r.ingredients || []) h += `<li><b>${esc(i.name)}</b>: ${esc(i.amount)} ${t.tags[i.source] || ""}</li>`;
+  h += `</ul><h3>${t.steps}</h3><ol>`;
+  for (const s of r.steps || []) h += `<li>${esc(s.instruction)}${s.source !== "her_words" && t.tags[s.source] ? " " + t.tags[s.source] : ""}`
+    + (lang === "hi" && s.her_words ? `<br><span class="her">"${esc(s.her_words)}"</span>` : "")
+    + (s.heat ? `<br><span class="heat">${t.flame}: ${esc(t.levels[s.heat] || s.heat)}${t.heat[s.heat_source] || ""}</span>` : "")
+    + (s.cue ? `<br><span class="cue">${t.watch}: ${esc(s.cue)}</span>` : "")
+    + (s.filled_note ? `<br><span class="fill">${t.filled}: ${esc(s.filled_note)}</span>` : "") + "</li>";
   h += "</ol>";
-  if (hands.length) h += '<h3>Her hands</h3><div class="hands">' + hands.map(x =>
-    `<figure><img src="${esc(x.image)}" alt="${esc(x.gesture)}"><figcaption>"${esc(x.phrase)}": ${esc(x.amount)}</figcaption></figure>`).join("") + "</div>";
-  if (r.unclear && r.unclear.length) h += "<h3>Ask her about</h3><ul>" + r.unclear.map(u => `<li>${esc(u)}</li>`).join("") + "</ul>";
+  if (r.tips && r.tips.length) h += `<h3>${t.tips}</h3><ul>` + r.tips.map(x => `<li>${esc(x)}</li>`).join("") + "</ul>";
+  const hands = last.hands || [];
+  if (hands.length) h += `<h3>${t.hands}</h3><div class="hands">` + hands.map(x =>
+    `<figure><img src="${esc(x.image)}" alt=""><figcaption>${lang === "hi" ? `"${esc(x.phrase)}"` : esc(x.amount)}</figcaption></figure>`).join("") + "</div>";
+  if (r.unclear && r.unclear.length) h += `<h3>${t.ask}</h3><ul>` + r.unclear.map(u => `<li>${esc(u)}</li>`).join("") + "</ul>";
   $("out").innerHTML = h + "</div>";
 }
 </script></body></html>"""

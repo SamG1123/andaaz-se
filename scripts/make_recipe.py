@@ -35,6 +35,7 @@ from gestures import AMOUNTS, amount_for
 from watch_stove import heat_periods
 
 DEFAULT_MODEL = "amazon.nova-lite-v1:0"
+BEDROCK_MODELS = [DEFAULT_MODEL, "amazon.nova-pro-v1:0"]  # tried in turn when one is throttled
 # Cloud fallback while AWS is unavailable (key in GEMINI_API_KEY). Lite answers in seconds on the free tier;
 # when a model is overloaded or out of quota the next one is tried.
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.7-flash", "gemini-3.5-flash"]
@@ -484,7 +485,8 @@ def run(args: argparse.Namespace, agent=None, translator=None) -> Path:
     injected = agent is not None
     agent_translator = (lambda a, *_: a) if injected else (
         lambda a, m, ar, pr: make_translator(m, ar.region, pr, getattr(ar, "ollama_host", "http://localhost:11434")))
-    tries = [model_id] + ([m for m in GEMINI_MODELS if m != model_id] if provider == "gemini" and not injected else [])
+    chain = {"gemini": GEMINI_MODELS, "bedrock": BEDROCK_MODELS}.get(provider, [])
+    tries = [model_id] + ([m for m in chain if m != model_id] if not injected else [])
     for n, model_id in enumerate(tries):
         if not injected:
             agent = make_agent(model_id, args.region, args.temperature, provider,

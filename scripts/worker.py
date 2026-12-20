@@ -3,13 +3,14 @@
 
 The upload page (lambda/app.py) puts videos at s3://BUCKET/uploads/<id>.mp4.
 This worker watches that folder and for each new video:
-  1. downloads it and steadies it (prep_video.py)
-  2. Transcribe in Hindi (transcribe_clip.py)
+  1. downloads it and makes a 720p copy (prep_video.py; --stabilize also steadies it, slowly)
+  2. Amazon Transcribe (transcribe_clip.py; Hindi unless --language says otherwise)
   3. MediaPipe hand points (hand_landmarks.py)
-  4. flame level and pan from sharp frames, read by Bedrock (watch_stove.py)
+  4. heat and what goes into the pan, from sharp frames read by Bedrock (watch_stove.py)
   5. aligns words and hands (align.py)
-  6. writes the recipe with Bedrock (make_recipe.py)
-  7. uploads results/<id>/recipe.json (+ .md, stills)
+  6. writes the recipe with the Strands agent on Bedrock, in English and in Hindi (make_recipe.py)
+  7. prints the cookbook pages, one PDF per language (make_cookbook.py; needs Chrome or Edge)
+  8. uploads results/<id>/: recipe.json, recipe_hi.json, cookbook_en.pdf, cookbook_hi.pdf, stills
 and keeps results/<id>/status.json up to date, which the page polls.
 
 Example:
@@ -27,10 +28,15 @@ from pathlib import Path
 
 import align
 import hand_landmarks
+import make_cookbook
 import make_recipe
 import prep_video
 import transcribe_clip
 import watch_stove
+
+
+CONTENT_TYPES = {".jpg": "image/jpeg", ".json": "application/json; charset=utf-8", ".pdf": "application/pdf",
+                 ".md": "text/markdown; charset=utf-8"}
 
 
 def put_json(s3, bucket: str, key: str, data: dict) -> None:
@@ -61,7 +67,8 @@ def pending_uploads(s3, bucket: str) -> list[str]:
 
 def process(vid: str, args, s3, steps=None) -> None:
     steps = steps or {"prep": prep_video.run, "transcribe": transcribe_clip.run, "hands": hand_landmarks.run,
-                      "stove": watch_stove.run, "align": align.run, "recipe": make_recipe.run}
+                      "stove": watch_stove.run, "align": align.run, "recipe": make_recipe.run,
+                      "cookbook": make_cookbook.run}
     status_key = f"results/{vid}/status.json"
     work = Path(args.work) / vid
     work.mkdir(parents=True, exist_ok=True)
@@ -74,12 +81,14 @@ def process(vid: str, args, s3, steps=None) -> None:
     try:
         status("downloading")
         s3.download_file(args.bucket, f"uploads/{vid}.mp4", str(video))
-        status("steadying the video")
+        stabilize = getattr(args, "stabilize", False)
+        status("steadying the video" if stabilize else "preparing the video")
         steady = work / f"{vid}_steady.mp4"
-        steps["prep"](Namespace(video=str(video), out=str(steady), width=1280, fps=30, no_stabilize=False))
+        steps["prep"](Namespace(video=str(video), out=str(steady), width=1280, fps=30, no_stabilize=not stabilize))
         video = steady
         status("listening to her words")
-        steps["transcribe"](Namespace(video=str(video), bucket=args.bucket, region=args.region, language="hi-IN",
+        steps["transcribe"](Namespace(video=str(video), bucket=args.bucket, region=args.region,
+                                      language=getattr(args, "language", "hi-IN"),
                                       prefix="andaaz-se", out=str(work), speakers=0, no_extract=False,
                                       poll=5.0, timeout=1800.0))
         status("watching her hands")
@@ -87,21 +96,29 @@ def process(vid: str, args, s3, steps=None) -> None:
                                  num_hands=2, min_conf=0.5, preview=False))
         status("watching the stove")
         steps["stove"](Namespace(video=str(video), out=str(work), every=3.0, min_sharp=40.0, describe=True,
-                                 region=args.region, model=args.bedrock_model))
+                                 provider="bedrock", region=args.region, model=args.bedrock_model))
         status("matching words and gestures")
         steps["align"](Namespace(out_dir=str(work), video=str(video), debug=False))
-        status("writing the recipe")
+        status("writing the recipe in English and Hindi")
         steps["recipe"](Namespace(out_dir=str(work), model=args.bedrock_model, region=args.region, temperature=0.2,
-                                  reference=None))
+                                  provider="bedrock", reference=None))
+        status("making the cookbook PDFs")
+        note = {}
+        try:
+            steps["cookbook"](Namespace(out_dir=str(work), video=str(video)))
+        except (Exception, SystemExit) as e:  # no browser on this machine: the recipe still goes up
+            note = {"note": f"no cookbook PDFs: {str(e)[:200]}"}
+            print(f"[{vid}] {note['note']}")
 
         stills = [p.name for p in sorted(work.glob("cue_*.jpg")) + sorted(work.glob("add_*.jpg"))]
-        for f in ["recipe.json", "recipe.md", "aligned.json", "transcript.txt", "visual.json", "notes.json"] + stills:
+        files = ["recipe.json", "recipe.md", "recipe_hi.json", "recipe_hi.md", "cookbook_en.pdf", "cookbook_hi.pdf",
+                 "cover.jpg", "aligned.json", "transcript.txt", "visual.json", "notes.json"] + stills
+        for f in files:
             path = work / f
             if path.exists():
-                ctype = {".jpg": "image/jpeg", ".json": "application/json; charset=utf-8"}.get(
-                    path.suffix, "text/plain; charset=utf-8")
+                ctype = CONTENT_TYPES.get(path.suffix, "text/plain; charset=utf-8")
                 s3.upload_file(str(path), args.bucket, f"results/{vid}/{f}", ExtraArgs={"ContentType": ctype})
-        status("done")
+        status("done", **note)
     except KeyboardInterrupt:  # Ctrl+C: don't leave the page waiting on a step that will never finish
         status("failed", error="the worker was stopped while processing this video; upload it again")
         raise
@@ -126,6 +143,8 @@ def main(argv=None) -> None:
     p.add_argument("--work", default="work", help="local folder for downloads and outputs")
     p.add_argument("--model-path", default=str(hand_landmarks.DEFAULT_MODEL))
     p.add_argument("--bedrock-model", default=make_recipe.DEFAULT_MODEL)
+    p.add_argument("--language", default="hi-IN", help="spoken language for Transcribe: hi-IN (default), en, ... or auto")
+    p.add_argument("--stabilize", action="store_true", help="steady shaky videos first (slow: about 4x the length)")
     p.add_argument("--every", type=float, default=10.0, help="seconds between checks")
     p.add_argument("--once", action="store_true")
     args = p.parse_args(argv)
