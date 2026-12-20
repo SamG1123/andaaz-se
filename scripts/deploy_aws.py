@@ -87,14 +87,17 @@ def ensure_role(iam, bucket: str) -> str:
     iam.put_role_policy(RoleName=ROLE, PolicyName="andaaz-se-bucket", PolicyDocument=json.dumps({
         "Version": "2012-10-17", "Statement": [
             {"Effect": "Allow", "Action": "s3:PutObject", "Resource": f"arn:aws:s3:::{bucket}/uploads/*"},
-            {"Effect": "Allow", "Action": "s3:GetObject", "Resource": f"arn:aws:s3:::{bucket}/results/*"}]}))
+            {"Effect": "Allow", "Action": "s3:GetObject", "Resource": f"arn:aws:s3:::{bucket}/results/*"},
+            {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": f"arn:aws:s3:::{bucket}",
+             "Condition": {"StringLike": {"s3:prefix": ["uploads/*"]}}}]}))
     if fresh:
         time.sleep(12)  # a new role takes a few seconds before Lambda can use it
     return arn
 
 
 def ensure_function(lam, role_arn: str, bucket: str, upload_key: str) -> str:
-    env = {"Variables": {"BUCKET": bucket, "UPLOAD_KEY": upload_key, "MAX_MB": "500"}}
+    env = {"Variables": {"BUCKET": bucket, "UPLOAD_KEY": upload_key, "MAX_MB": "500",
+                         "DAILY_LIMIT": os.environ.get("ANDAAZ_DAILY_LIMIT", "10")}}
     try:
         lam.get_function(FunctionName=FUNCTION)
         lam.update_function_code(FunctionName=FUNCTION, ZipFile=code_zip())
@@ -319,7 +322,8 @@ def main(argv=None) -> None:
         ensure_worker(session, bucket, args.region)
     print(f"\nBucket:    {bucket}")
     print(f"Page:      {url}?key={upload_key}")
-    print("The key is in .env (ANDAAZ_UPLOAD_KEY); anyone with the link can upload, so share it carefully.")
+    print("Anyone can upload, up to ANDAAZ_DAILY_LIMIT (default 10) videos a day; "
+          "your own link with ?key=<ANDAAZ_UPLOAD_KEY from .env> skips that limit.")
     if not args.worker:
         print(f"Worker:    python scripts/worker.py --bucket {bucket} --region {args.region}")
 

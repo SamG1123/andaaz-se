@@ -84,6 +84,21 @@ def pending_uploads(s3, bucket: str) -> list[str]:
     return ids
 
 
+MAX_MINUTES = float(os.environ.get("ANDAAZ_MAX_MINUTES", "20"))  # Transcribe is paid by the minute
+
+
+def video_minutes(path) -> float:
+    """Length in minutes, or 0 if it can't be read (prep then reports the real problem)."""
+    try:
+        import cv2
+        cap = cv2.VideoCapture(str(path))
+        frames, fps = cap.get(cv2.CAP_PROP_FRAME_COUNT), cap.get(cv2.CAP_PROP_FPS)
+        cap.release()
+        return frames / fps / 60 if fps and frames > 0 else 0.0
+    except Exception:
+        return 0.0
+
+
 def process(vid: str, args, s3, steps=None) -> None:
     steps = steps or {"prep": prep_video.run, "transcribe": transcribe_clip.run, "hands": hand_landmarks.run,
                       "stove": watch_stove.run, "align": align.run, "recipe": make_recipe.run,
@@ -100,6 +115,10 @@ def process(vid: str, args, s3, steps=None) -> None:
     try:
         status("downloading")
         s3.download_file(args.bucket, f"uploads/{vid}.mp4", str(video))
+        minutes = video_minutes(video)
+        if minutes > MAX_MINUTES:
+            raise ValueError(f"this video is {minutes:.0f} minutes long; videos up to {MAX_MINUTES:.0f} minutes "
+                             "are accepted")
         knob = uploaded_knob(s3, args.bucket, vid) or os.environ.get("ANDAAZ_KNOB") or None
         stabilize = getattr(args, "stabilize", False)
         status("steadying the video" if stabilize else "preparing the video")

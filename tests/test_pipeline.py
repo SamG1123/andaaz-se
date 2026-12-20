@@ -291,6 +291,9 @@ class FakeLambdaS3:
     def generate_presigned_url(self, op, Params, ExpiresIn):
         return f"https://{Params['Bucket']}.s3.amazonaws.com/{Params['Key']}?signed"
 
+    def list_objects_v2(self, Bucket, Prefix, **kw):
+        return {"Contents": [o for o in getattr(self, "listed", []) if o["Key"].startswith(Prefix)]}
+
 
 def call(method, path, query=None):
     return app.handler({"requestContext": {"http": {"method": method}}, "rawPath": path,
@@ -329,13 +332,22 @@ def test_lambda_returns_hand_stills(monkeypatch):
     assert done["hands"][0]["phrase"] == "इतना सा"
 
 
-def test_lambda_upload_key(monkeypatch):
+def test_lambda_open_uploads_have_a_daily_limit_the_key_skips(monkeypatch):
+    import datetime
     monkeypatch.setenv("BUCKET", "demo-bucket")
     monkeypatch.setenv("UPLOAD_KEY", "gajar")
-    monkeypatch.setattr(app, "_s3", FakeLambdaS3())
-    assert call("POST", "/upload")["statusCode"] == 403
-    assert call("POST", "/upload", {"key": "wrong"})["statusCode"] == 403
-    assert call("POST", "/upload", {"key": "gajar"})["statusCode"] == 200
+    monkeypatch.setenv("DAILY_LIMIT", "2")
+    fake = FakeLambdaS3()
+    now, old = datetime.datetime.now(datetime.timezone.utc), datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc)
+    fake.listed = [{"Key": "uploads/old.mp4", "LastModified": old}, {"Key": "uploads/a.mp4", "LastModified": now}]
+    monkeypatch.setattr(app, "_s3", fake)
+    assert call("POST", "/upload")["statusCode"] == 200                 # 1 today: anyone can upload
+    fake.listed.append({"Key": "uploads/b.mp4", "LastModified": now})
+    assert call("POST", "/upload")["statusCode"] == 429                 # 2 today: limit reached
+    assert call("POST", "/upload", {"key": "wrong"})["statusCode"] == 429
+    assert call("POST", "/upload", {"key": "gajar"})["statusCode"] == 200  # the owner's link skips it
+    monkeypatch.setenv("DAILY_LIMIT", "0")
+    assert call("POST", "/upload")["statusCode"] == 403                 # 0: key required
     assert call("GET", "/")["statusCode"] == 200  # the page itself always loads
 
 
@@ -345,6 +357,7 @@ def test_lambda_presign_with_real_boto3(monkeypatch):
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "example")
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
     monkeypatch.setattr(app, "_s3", None)
+    monkeypatch.setattr(app, "uploads_today", lambda bucket: 0)
     up = json.loads(call("POST", "/upload")["body"])
     assert "policy" in up["fields"] and up["fields"]["Content-Type"] == "video/mp4"
     monkeypatch.setattr(app, "_s3", None)
@@ -1230,6 +1243,7 @@ def test_knob_from_the_page_travels_with_the_upload(monkeypatch):
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "example")
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
     monkeypatch.setattr(app, "_s3", None)
+    monkeypatch.setattr(app, "uploads_today", lambda bucket: 0)
     body = json.dumps({"knob": "right = off,\n top = high; left = medium"})
     event = {"requestContext": {"http": {"method": "POST"}}, "rawPath": "/upload", "queryStringParameters": {},
              "isBase64Encoded": True, "body": base64.b64encode(body.encode()).decode()}
