@@ -35,9 +35,11 @@ from gestures import AMOUNTS, amount_for
 from watch_stove import heat_periods
 
 # Nova 2 Lite through its US inference profile; Nova Lite (v1) garbled the long structured recipe.
-# ANDAAZ_BEDROCK_MODEL picks another (the Fargate task sets it), e.g. us.anthropic.claude-haiku-4-5-20251001-v1:0.
-DEFAULT_MODEL = os.environ.get("ANDAAZ_BEDROCK_MODEL") or "us.amazon.nova-2-lite-v1:0"
-BEDROCK_MODELS = [DEFAULT_MODEL, "us.amazon.nova-2-lite-v1:0", "us.amazon.nova-pro-v1:0"]  # tried in turn when busy
+# Kimi K2.5 wrote the most careful recipe of the Bedrock models tried (honest sources, sensible fills, Hindi version);
+# Nova Lite/Pro broke the long answer, Nova 2 Lite mislabelled sources. ANDAAZ_BEDROCK_MODEL picks another.
+DEFAULT_MODEL = os.environ.get("ANDAAZ_BEDROCK_MODEL") or "moonshotai.kimi-k2.5"
+BEDROCK_MAX_OUTPUT = 16000  # tokens; a recipe with its Hindi words runs to ~8-10k
+BEDROCK_MODELS = [DEFAULT_MODEL, "moonshotai.kimi-k2.5", "openai.gpt-oss-120b-1:0", "us.amazon.nova-2-lite-v1:0"]
 # Cloud fallback while AWS is unavailable (key in GEMINI_API_KEY). Lite answers in seconds on the free tier;
 # when a model is overloaded or out of quota the next one is tried.
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.7-flash", "gemini-3.5-flash"]
@@ -49,7 +51,9 @@ def is_busy(e: Exception) -> bool:
     text = f"{type(e).__name__} {e}"
     return any(k in text for k in ("Throttled", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "high demand", "429", "503",
                                    # the model broke its own answer (Bedrock): another model may not
-                                   "modelStreamErrorException", "invalid sequence"))
+                                   "modelStreamErrorException", "invalid sequence",
+                                   # the account can't use this model (yet): try the next one
+                                   "not available for this account", "use case details have not been submitted"))
 DEFAULT_OLLAMA_MODEL = "qwen2.5:3b"  # local fallback; needs tool calling. 7b is better but too slow on a laptop CPU
 OLLAMA_CONTEXT = 20480  # tokens: system prompt + her words + the schema + the recipe it writes
 # Ollama spreads work over every core; on laptop chips with fast and slow cores that made writing 3-4x slower
@@ -254,7 +258,13 @@ def make_agent(model_id: str, region: str | None, temperature: float,
                             options={"num_ctx": OLLAMA_CONTEXT, "num_thread": OLLAMA_THREADS}, max_tokens=OLLAMA_MAX_OUTPUT, keep_alive="15m")
     else:
         from strands.models import BedrockModel
-        model = BedrockModel(model_id=model_id, region_name=region, temperature=temperature)
+        from botocore.config import Config
+        # A whole recipe is long: room for it, and patience while a slower model writes it.
+        settings = {"max_tokens": BEDROCK_MAX_OUTPUT}
+        if "claude-haiku-5" not in model_id:  # newer Claude models reject a temperature
+            settings["temperature"] = temperature
+        model = BedrockModel(model_id=model_id, region_name=region,
+                             boto_client_config=Config(read_timeout=600, retries={"max_attempts": 3}), **settings)
     return Agent(model=model, system_prompt=SYSTEM_PROMPT, tools=[tool(amount_for_gesture)],
                  callback_handler=None)
 

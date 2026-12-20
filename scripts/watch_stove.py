@@ -40,13 +40,15 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import re
 from pathlib import Path
 
 HEATS = ["off", "low", "medium", "high", "unknown"]
 KNOWN_HEATS = {"off", "low", "medium", "high"}
 HEAT_FROM = ["flame", "knob", "display", "none"]
-DEFAULT_MODEL = "amazon.nova-lite-v1:0"
+# Bedrock model that reads the frames (needs images); ANDAAZ_VISION_MODEL picks another.
+DEFAULT_MODEL = os.environ.get("ANDAAZ_VISION_MODEL") or "us.amazon.nova-2-lite-v1:0"
 DEFAULT_OLLAMA_VISION = "qwen2.5vl:7b"
 DEFAULT_GEMINI_VISION = "gemini-3.5-flash-lite"  # cloud fallback while AWS is unavailable; key in GEMINI_API_KEY
 GEMINI_VISION_FALLBACKS = ["gemini-3.7-flash", "gemini-3.5-flash"]  # when the first is overloaded or out of quota

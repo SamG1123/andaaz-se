@@ -22,6 +22,19 @@ Every time on that page plays the video from that moment.
 - Works on any Hindi cooking video. Per stove, mark the knob once if the flame is hidden (see below). It works on a finished recording, not on live video.
 - Needs the [Ollama app](https://ollama.com) with `ollama pull qwen2.5:3b` (about 1.9 GB) for the recipe step. `--model qwen2.5:7b` writes better but is very slow without a GPU.
 
+## On AWS: upload from a phone, nothing running on your computer
+
+```bash
+aws configure                                   # an IAM user's keys, region us-east-1
+python scripts/deploy_aws.py --worker           # needs Docker running; prints the page link
+```
+
+- The page (Lambda function URL) shrinks big videos in the browser, then uploads them straight to a private S3 bucket.
+- Each upload starts its own Fargate container (S3 -> EventBridge -> ECS) running the whole pipeline: Amazon Transcribe for her words, MediaPipe for her hands, a Bedrock vision model for the stove, and the Strands agent on Bedrock for the recipe in English and Hindi and the cookbook PDFs. Nothing runs between videos.
+- Models: `ANDAAZ_BEDROCK_MODEL` (recipe, default Kimi K2.5) and `ANDAAZ_VISION_MODEL` (stove frames, default Nova 2 Lite); set them before deploying to change them.
+- A 60-second clip took 1.5 minutes from upload to PDFs. Cost per 13-minute video is roughly $0.45: Transcribe ~$0.31, Bedrock ~$0.10, Fargate ~$0.04.
+- The bucket name and the page's upload key are kept in `.env` (git-ignored). Uploaded videos are deleted after 7 days; results stay.
+
 ## Day 1: words and hands, each with timestamps
 
 | Script | What it does | Output |

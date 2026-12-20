@@ -204,12 +204,11 @@ def worker_roles(iam, bucket: str, region: str, account: str) -> tuple[str, str,
         {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": f"arn:aws:s3:::{bucket}"},
         {"Effect": "Allow", "Action": ["transcribe:StartTranscriptionJob", "transcribe:GetTranscriptionJob"],
          "Resource": "*"},
-        # The "us." inference profiles send each call to a US region with capacity, so allow the models there too.
+        # Calling Bedrock models only (no training or setup). The "us." inference profiles send each call to a
+        # US region with capacity, so the models there are allowed too.
         {"Effect": "Allow", "Action": ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"],
-         "Resource": [f"arn:aws:bedrock:{region}:{account}:inference-profile/us.amazon.nova-*",
-                      "arn:aws:bedrock:us-*::foundation-model/amazon.nova-*",
-                      f"arn:aws:bedrock:{region}:{account}:inference-profile/us.anthropic.claude-haiku-4-5*",
-                      "arn:aws:bedrock:us-*::foundation-model/anthropic.claude-haiku-4-5*"]}]})
+         "Resource": [f"arn:aws:bedrock:{region}:{account}:inference-profile/*",
+                      "arn:aws:bedrock:us-*::foundation-model/*"]}]})
     events_trust = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "events.amazonaws.com"},
                                                             "Action": "sts:AssumeRole"}]}
     events = ensure_role_with(iam, EVENTS_ROLE, events_trust, [], {"Version": "2012-10-17", "Statement": [
@@ -243,7 +242,7 @@ def push_image(ecr, region: str, run=subprocess.run) -> str:
 
 
 def ensure_worker(session, bucket: str, region: str, image: str | None = None, model: str | None = None) -> None:
-    model = model or os.environ.get("ANDAAZ_BEDROCK_MODEL") or "us.amazon.nova-2-lite-v1:0"
+    model = model or os.environ.get("ANDAAZ_BEDROCK_MODEL") or "moonshotai.kimi-k2.5"
     account = session.client("sts").get_caller_identity()["Account"]
     subnet, group = ensure_network(session.client("ec2"))
     execution, task, events_role = worker_roles(session.client("iam"), bucket, region, account)
@@ -252,7 +251,10 @@ def ensure_worker(session, bucket: str, region: str, image: str | None = None, m
         logs.create_log_group(logGroupName=LOG_GROUP)
     except logs.exceptions.ResourceAlreadyExistsException:
         pass
-    logs.put_retention_policy(logGroupName=LOG_GROUP, retentionInDays=7)
+    try:  # old logs are deleted after a week; without the permission they're kept (a few cents)
+        logs.put_retention_policy(logGroupName=LOG_GROUP, retentionInDays=7)
+    except Exception as e:
+        print(f"  (logs kept without expiry: {str(e)[:90]})")
     image = image or push_image(session.client("ecr"), region)
     ecs = session.client("ecs")
     cluster = ecs.create_cluster(clusterName=NAME)["cluster"]["clusterArn"]  # returns the existing one if there

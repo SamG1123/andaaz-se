@@ -104,7 +104,7 @@ def process(vid: str, args, s3, steps=None) -> None:
                                  num_hands=2, min_conf=0.5, preview=False))
         status("watching the stove")
         steps["stove"](Namespace(video=str(video), out=str(work), every=3.0, min_sharp=40.0, describe=True,
-                                 provider="bedrock", region=args.region, model=args.bedrock_model))
+                                 provider="bedrock", region=args.region, model=watch_stove.DEFAULT_MODEL))
         status("matching words and gestures")
         steps["align"](Namespace(out_dir=str(work), video=str(video), debug=False))
         status("writing the recipe in English and Hindi")

@@ -7,6 +7,7 @@ FROM python:3.12-slim-bookworm
 # Chrome's headless-only build prints the cookbook PDFs; Lohit Devanagari and Liberation are small fonts for Hindi and English.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends chromium-headless-shell fonts-lohit-deva fonts-liberation ca-certificates \
+    libegl1 libgles2 \
  && rm -rf /var/lib/apt/lists/* /usr/share/doc /usr/share/man
 COPY --from=ffmpeg /ffmpeg /usr/local/bin/
 
