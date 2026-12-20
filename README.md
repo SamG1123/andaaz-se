@@ -7,6 +7,7 @@ Made for **WeMakeDevs Winter Hacks on AWS**.
 - **Try it:** https://7r6paqqhxhcno6m4eg67wzwnam0oayvo.lambda-url.us-east-1.on.aws/
 - **Demo video:** https://youtu.be/ljBymDbmjrQ
 - **Recipe video (the one used in the demo):** https://youtu.be/W7tRx7CE9ok
+- **Writeup:** [submission/WRITEUP.md](submission/WRITEUP.md)
 
 You can upload from your phone, no app or login. There's a limit of 10 videos a day (for everyone combined) and 20 minutes per video, because every video costs me real money on AWS. Uploaded videos get deleted after 7 days.
 
