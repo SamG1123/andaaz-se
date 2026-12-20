@@ -46,7 +46,9 @@ svg{position:absolute;left:0;top:0;pointer-events:none}
     <path d="M230 390 V514"/>                      <!-- phone -> s3 upload -->
     <path d="M380 590 H436"/>                      <!-- s3 -> eventbridge -->
     <path d="M750 590 H814"/>                      <!-- eventbridge -> fargate -->
+    <path d="M330 518 V455 H600 V418" stroke-dasharray="9 7"/> <!-- lambda reads results back from s3 -->
   </g>
+  <text x="345" y="447" fill="#1E3F8F" font-family="Mukta, sans-serif" font-size="20" font-weight="500">reads results</text>
 </svg>
 <div class="note">Recipe model and vision model are one setting each. About $0.45 for a 13-minute video: Transcribe $0.31, Bedrock $0.10, Fargate $0.04.</div>
 </body></html>
