@@ -19,7 +19,7 @@ Fill in the [brackets] with your own details before recording.
 
 | Time | On screen | You say |
 |---|---|---|
-| 0:00-0:12 | Her video, sound on: the moment she says "थोड़ा सा" and shows it with her hand. Freeze on the hand. | "This is my [nani], making matar kachori. Ask her how much hing, and she says 'thoda sa'. Andaaz se. By feel." |
+| 0:00-0:12 | Her video, sound on: the moment she says "थोड़ा सा" and shows it with her hand. Freeze on the hand. | "This is my mom, making matar kachori. Ask her how much hing, and she says 'thoda sa'. Andaaz se. By feel." |
 | | **Title card: About the project** | |
 | 0:12-0:30 | The page's top: the big "इतना सा", then it changes to "means about ½ teaspoon of salt". | "Every winter the same dishes come back: gajar ka halwa, sarson ka saag, these kachoris when fresh peas arrive. The recipe lives in one person's hands. Andaaz Se is for the grandchild who wants to cook them: in a hostel, in another city, or next winter, when she isn't there to ask." |
 | 0:30-0:42 | **Phone recording:** open the link, choose the clip, open "Can't see the flame?", type the knob description, tap Make the recipe. Then 2 seconds of the progress list. | "You film her cooking the way she always does and upload it from your phone. No app, no account. Her pan hides the flame, so I say how her knob turns." |
