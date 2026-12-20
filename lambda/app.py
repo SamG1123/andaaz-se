@@ -128,7 +128,7 @@ PAGE = """<!doctype html>
  .langs button.on{background:#c2410c;color:#fff} .pdfs a{margin-right:1rem}
 </style></head><body>
 <h1>Andaaz Se</h1><p class="sub">Upload a video of an elder cooking in Hindi. Get a recipe a beginner can follow, with her "itna sa" turned into amounts.</p>
-<div class="box"><input type="file" id="file" accept="video/mp4"> <button id="go">Upload</button>
+<div class="box"><input type="file" id="file" accept="video/*"> <button id="go">Upload</button>
 <p id="msg"></p></div>
 <div id="out"></div>
 <script>
@@ -150,8 +150,37 @@ const L = {
        heat: {on_screen: " (वीडियो में दिखा)", filled_in: " (अंदाज़ से)", told_later: " (बाद में बताया)", said: " (उन्होंने बताया)"}}};
 let last = null;
 const fail = text => { $("msg").textContent = text; $("go").disabled = false; };
+// Big phone videos are shrunk in the browser before upload: 720p is all the pipeline uses, and it uploads
+// several times faster. Uses the browser's own video encoder (WebCodecs) through Mediabunny.
+const MB = 1024 * 1024, SHRINK_OVER = 120 * MB;
+async function shrink(file, progress) {
+  const M = await import("https://cdn.jsdelivr.net/npm/mediabunny@1/+esm");
+  const input = new M.Input({source: new M.BlobSource(file), formats: M.ALL_FORMATS});
+  const track = await input.getPrimaryVideoTrack();
+  if (!track) throw new Error("no video in this file");
+  const landscape = track.displayWidth >= track.displayHeight, side = Math.max(track.displayWidth, track.displayHeight);
+  const size = side > 1280 ? (landscape ? {width: 1280} : {height: 1280}) : {};
+  const output = new M.Output({format: new M.Mp4OutputFormat({fastStart: "in-memory"}), target: new M.BufferTarget()});
+  const conv = await M.Conversion.init({input, output,
+    video: {...size, codec: "avc", bitrate: 1500000}, audio: {codec: "aac", bitrate: 96000}});
+  if (!conv.isValid) throw new Error("this browser can't convert this video");
+  conv.onProgress = progress;
+  await conv.execute();
+  return new File([output.target.buffer], "video.mp4", {type: "video/mp4"});
+}
 $("go").onclick = async () => {
-  const f = $("file").files[0]; if (!f) { $("msg").textContent = "Pick an mp4 first."; return; }
+  let f = $("file").files[0]; if (!f) { $("msg").textContent = "Pick a video first."; return; }
+  $("go").disabled = true;
+  if (f.size > SHRINK_OVER || f.type !== "video/mp4") {
+    try {
+      const before = f.size;
+      f = await shrink(f, p => { $("msg").textContent = `Making the video smaller before upload... ${Math.round(p * 100)}%`; });
+      $("msg").textContent = `Smaller: ${Math.round(before / MB)} MB -> ${Math.round(f.size / MB)} MB`;
+    } catch (e) {  // no WebCodecs here: an mp4 can still go up as it is, if it fits
+      if (f.type !== "video/mp4") return fail("This browser can't convert this video; try Chrome or Edge, or upload an mp4.");
+      console.warn("shrink failed, uploading as is:", e);
+    }
+  }
   $("go").disabled = true; $("msg").textContent = "Uploading...";
   try {
     const res = await fetch("upload?key=" + encodeURIComponent(key), {method: "POST"});
@@ -161,7 +190,7 @@ $("go").onclick = async () => {
     Object.entries(up.fields).forEach(([k, v]) => form.append(k, v));
     form.append("file", f);
     const r = await fetch(up.url, {method: "POST", body: form});
-    if (!r.ok) return fail("Upload failed (" + r.status + "). Is the file under the size limit?");
+    if (!r.ok) return fail("Upload failed (" + r.status + "). The video may be too big: try Chrome or Edge, which shrink it first.");
     poll(up.id, 0);
   } catch (e) { fail("Upload failed: " + e.message); }
 };

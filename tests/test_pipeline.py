@@ -1183,3 +1183,21 @@ def test_transcribe_language_settings():
     assert transcribe_clip.language_settings("hi") == {"LanguageCode": "hi-IN"}
     assert transcribe_clip.language_settings("hi-IN") == {"LanguageCode": "hi-IN"}
     assert transcribe_clip.language_settings("auto")["IdentifyLanguage"] is True
+
+
+def test_deploy_saves_settings_in_env_without_touching_other_lines(tmp_path):
+    import deploy_aws
+    env = tmp_path / ".env"
+    env.write_text("GEMINI_API_KEY=abc\nANDAAZ_BUCKET=old\n", encoding="utf-8")
+    deploy_aws.save_env("ANDAAZ_BUCKET", "andaaz-se-1234", env)
+    deploy_aws.save_env("ANDAAZ_UPLOAD_KEY", "k", env)
+    assert env.read_text(encoding="utf-8").splitlines() == ["GEMINI_API_KEY=abc", "ANDAAZ_BUCKET=andaaz-se-1234",
+                                                             "ANDAAZ_UPLOAD_KEY=k"]
+    import zipfile, io
+    assert zipfile.ZipFile(io.BytesIO(deploy_aws.code_zip())).namelist() == ["app.py"]
+
+
+def test_upload_page_shrinks_big_or_non_mp4_videos_first():
+    import app
+    assert 'accept="video/*"' in app.PAGE and "async function shrink(" in app.PAGE
+    assert "f.size > SHRINK_OVER || f.type !== \"video/mp4\"" in app.PAGE
