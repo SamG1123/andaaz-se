@@ -1,59 +1,72 @@
-# Andaaz Se: turning a grandmother's "itna sa" into a recipe anyone can follow
+# Andaaz Se: turning nani's "itna sa" into a recipe anyone can follow
 
-<!-- Draft for Sam. Fill the [brackets], then delete the one path in "How AWS fits" that you did not use. -->
+**Live:** https://7r6paqqhxhcno6m4eg67wzwnam0oayvo.lambda-url.us-east-1.on.aws/
+**Code:** https://github.com/SamG1123/andaaz-se
+**Demo:** [YouTube link]
 
-## The problem
+## About the project
 
-Winter is when families cook together. It's when [dish, e.g. gajar ka halwa / sarson ka saag / til laddoo] comes out, and when we finally watch the people who make it best. But family recipes live in hands, not on paper. My [grandmother / mother] cooks by andaaz: "itna sa namak", "thoda sa ghee", a pinch shown with her fingers, the flame turned down without a word. Record her on a phone and you get a video nobody can cook from.
+Every winter the same dishes come back at home: gajar ka halwa, sarson ka saag, and matar kachori once the fresh peas show up. And every winter I realise I can't make any of them without my nani standing next to me. She doesn't measure. It's "itna sa namak", "thoda sa hing", a pinch shown with her fingers, and the flame turned down without saying anything. I tried recording her on my phone once, but you can't really cook from a video where the amounts are hand gestures.
 
-## What Andaaz Se does
+Andaaz Se ("by estimate") fixes that. You film her cooking and talking in Hindi like she normally does, upload the video from your phone, and about 15 minutes later you get:
 
-You record her cooking and talking in Hindi, the way she normally does. Andaaz Se turns that one video into a beginner recipe:
+- a recipe with ingredients and numbered steps, in **English and in Hindi** (separate, never mixed on one page)
+- amounts for her vague words, read from **what her hands were doing** at that moment
+- the **flame level** for each step, from the video or from the knob if the pan hides the flame
+- a label on every amount showing where it came from: **she said it, from her hands, seen on video, or filled in**. Nothing gets put in her mouth.
+- an **"Ask her about" list** for whatever it couldn't figure out, so you can call her and check
+- two **printable cookbook PDFs**
 
-- **Her words, timed.** The Hindi speech becomes text with a time for every word.
-- **Her hands, read as amounts.** When she says "itna" or "thoda" and shows a pinch or a handful, hand tracking reads the gesture at that moment and turns it into an amount like "about 1/8 tsp". When she names the amount herself ("थोड़ा सा, आधा चम्मच"), her words win.
-- **What she doesn't say.** The video is sampled for the stove, so the heat and what's in the pan are noted even when she never mentions them. When the pan hides the flame, the heat is read from the stove knob, which is followed through the video as the phone moves.
-- **What's missing, filled in honestly.** Gaps are filled only from a published recipe for the same dish, and every filled detail is labelled "filled in, not from her". Anything still unclear goes in an "Ask her about" list.
+It's for people like me: someone in a hostel or another city who wants to cook the family's winter food, and wants to save the recipe before it's only a memory.
 
-The result is a web page with ingredients, numbered steps, the flame for each step, a still of her hand for each vague amount, the heat over time, and her original Hindi words under each step. Every time on the page plays the video from that moment. One command (`scripts/run_local.py`) goes from video to page.
+## Tech stack and architecture
 
-## How AWS fits
+![architecture](architecture.png)
 
-<!-- PATH A: the AWS account is working -->
-- **Amazon S3** stores the uploaded video and every result.
-- **Amazon Transcribe** (hi-IN) turns her Hindi into timed words.
-- **Strands Agents** (AWS's open-source agent SDK) runs the recipe agent, with a tool that converts a gesture into an amount.
-- **Amazon Bedrock (Nova Lite)** is the model behind the agent, and also reads the stove frames for the flame level.
-- **AWS Lambda** (function URL) serves the upload page and hands out a pre-signed S3 upload link.
+- **Frontend:** one HTML page (plain HTML/CSS/JS) served by Lambda. Big phone videos are shrunk to 720p in the browser before upload using WebCodecs (through Mediabunny), so uploads are way faster.
+- **Worker:** one Python container that runs the whole pipeline:
+  1. **ffmpeg** makes a 720p copy
+  2. **Amazon Transcribe** turns her Hindi (`hi-IN`) into words with timestamps
+  3. **MediaPipe + OpenCV** track her hands; hand shape is mapped to rough amounts (pinch, palmful, fistful)
+  4. **Amazon Nova 2 Lite** looks at frames to read the flame or the knob, and notices when something goes into the pan without being named
+  5. an **alignment step** matches each "itna" / "thoda" to her hands and the heat at that moment
+  6. a **Strands Agents** agent writes the recipe as structured output (pydantic). The code then checks it (impossible amounts like "3 spoons of hing", ingredients used in a step but missing from the list, wrong source labels) and sends it back to the agent until it passes. Then it writes the Hindi version.
+  7. **headless Chromium** prints the cookbook PDFs
+- 65 offline tests with fake S3, Transcribe and models.
 
-<!-- PATH B: the AWS account review has not finished -->
-- **Strands Agents**, AWS's open-source agent SDK, runs the recipe agent locally with a local model (Ollama), with the same gesture-to-amount tool.
-- The code is written for **Amazon Transcribe, Amazon Bedrock, S3 and Lambda** (see `scripts/transcribe_clip.py`, `scripts/make_recipe.py`, `lambda/app.py`). My AWS account was suspended during the hackathon, so the demo runs the local fallbacks: faster-whisper for Hindi speech and Ollama for the model. Switching back is one flag: `--provider bedrock`.
+## How I used AWS
 
-Hand tracking (MediaPipe) and video steadying (ffmpeg) run on the laptop in both paths.
+Everything runs on AWS, and nothing runs when nobody's uploading:
 
-## Hard parts
+- **AWS Lambda** (function URL): serves the page, hands out a signed S3 upload form, and returns results. It also enforces a daily limit of 10 free uploads so a public link can't blow up my bill.
+- **Amazon S3**: private bucket for uploads and results. Uploads expire after 7 days.
+- **Amazon EventBridge**: an "object created" event on `uploads/` starts the worker.
+- **Amazon ECS on AWS Fargate**: one task per video (4 vCPU, 8 GB). It stops when the video is done.
+- **Amazon ECR**: stores the worker image. A lifecycle rule keeps only the 2 newest.
+- **Amazon CloudWatch Logs**: the worker's logs.
+- **Amazon Transcribe**: Hindi speech to text with word timings.
+- **Amazon Bedrock**: Kimi K2.5 behind the Strands agent for the recipe, and Nova 2 Lite for the stove frames. Both can be swapped with one env var.
+- **Strands Agents**: AWS's open-source agent SDK, used for the recipe agent and its gesture-to-amount tool.
+- One script (`scripts/deploy_aws.py --worker`) creates all of it, including a small VPC, roles limited to this bucket and these services, and the EventBridge rule.
 
-- **Amounts are gestures, not words.** "Itna" means nothing without the hand. Matching each vague word to the hand pose in the same second was the core of the project.
-- **Home video is shaky.** Phone footage is steadied before hand tracking, blurry frames are skipped, and the stove knob is found again in every frame as the camera moves.
-- **The flame is under the pan.** In my recording the kadhai hides the flame the whole time, so the heat comes from the knob. One check that it works: the knob reads OFF right after she says "गैस बंद कर देंगे".
-- **Her hands are usually busy.** On a real recording she mostly measured with spoons and jars, so a "pinch" was often just her fingers on a spoon. The pipeline now trusts the amount she says over her hands, marks weak hand readings, and asks about the rest.
-- **Not putting words in her mouth.** It was tempting to let the model "fix" the recipe. Instead every line says where it came from: her words, her hands, the video, or filled in.
+Cost for a 13-minute video is about **$0.45** (Transcribe ~$0.31, Bedrock ~$0.10, Fargate ~$0.04), plus a few cents a month for storage.
+
+## Learning and growth
+
+- **Test models on your own data before picking one.** I ran 7 Bedrock models on the same video: Nova Lite, Nova Pro, Nova 2 Lite, DeepSeek V3.2, gpt-oss-120b, Qwen3-Next and Kimi K2.5. The first one I picked (Nova Lite) couldn't produce the structured recipe at all. Some were slow (DeepSeek took 6 minutes and made 41 steps). Some made things up, like celery in a kachori. Kimi K2.5 was fast (about 1.5 minutes), kept the labels honest, and wrote good Hindi.
+- **Don't trust the first draft from an LLM.** It happily wrote "2-3 spoons of hing" because her hand was near the spice box. Adding checks in code that send the recipe back to the agent made a much bigger difference than tweaking the prompt.
+- **Some answers just aren't in the video.** In my video the knob is seen from above at an angle, and "off" and "medium" look the same. I even tried finding and cropping the knob in every frame with Qwen3-VL. It found the knob in 227 of 266 frames, but the readings didn't get better. So I made her words about the flame the main source, and everything read from video is labelled.
+- **Design for cost from the start.** Shrinking videos in the browser, preparing the video faster (10 minutes down to 2), one container per video instead of an always-on server, and a daily upload limit took the cost from "I can't leave this public" to about 45 cents a video.
+- **AWS accounts can get stuck.** My main account was suspended in the middle of the hackathon. When it came back, it was still blocked from Lambda, Transcribe and Fargate by an organization policy. So I built and deployed everything on my older account. Because the deploy script creates everything from scratch, switching accounts would only take one command.
 
 ## What's next
 
-- Let the family correct an amount once, and remember her personal "itna" for next time.
-- English and Hinglish output side by side.
-- A live mode that follows along while she cooks, instead of after the recording.
-- More languages (Transcribe supports several Indian languages).
+- Learn each person's "itna" (her pinch isn't my pinch)
+- Let the family correct an amount on the page and regenerate the recipe
+- More Indian languages (Transcribe supports several)
+- A live mode that follows along while she cooks
 
 ## AI tools I used
 
-<!-- The rules ask you to list every AI tool you used. Keep this honest and complete. -->
-- Claude: helped plan the project, write and test the code, and draft the guide and this writeup.
-- [any other tool you used]
-
-## Links
-
-- Repo: [public GitHub link]
-- Demo: [YouTube link, under 3 minutes]
+- **Claude (Claude Code):** helped me plan the project, write and debug the code and tests, set up the AWS deployment, design the page, and draft the docs and this writeup.
+- **In the app itself:** Kimi K2.5 and Amazon Nova 2 Lite on Amazon Bedrock, Amazon Transcribe, and MediaPipe's hand model. While testing I also tried Google Gemini and local Ollama models (Qwen 2.5).
