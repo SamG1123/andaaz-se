@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import time
 import traceback
@@ -52,6 +53,16 @@ def exists(s3, bucket: str, key: str) -> bool:
         return True
     except Exception:
         return False
+
+
+def uploaded_knob(s3, bucket: str, vid: str) -> str:
+    """How the stove's knob turns, as typed on the upload page (S3 metadata), or "" if not given."""
+    from urllib.parse import unquote
+    try:
+        meta = s3.head_object(Bucket=bucket, Key=f"uploads/{vid}.mp4").get("Metadata") or {}
+    except Exception:
+        return ""
+    return unquote(meta.get("knob", "")).strip()
 
 
 def upload_id(key: str) -> str | None:
@@ -89,6 +100,7 @@ def process(vid: str, args, s3, steps=None) -> None:
     try:
         status("downloading")
         s3.download_file(args.bucket, f"uploads/{vid}.mp4", str(video))
+        knob = uploaded_knob(s3, args.bucket, vid) or os.environ.get("ANDAAZ_KNOB") or None
         stabilize = getattr(args, "stabilize", False)
         status("steadying the video" if stabilize else "preparing the video")
         steady = work / f"{vid}_steady.mp4"
@@ -104,7 +116,8 @@ def process(vid: str, args, s3, steps=None) -> None:
                                  num_hands=2, min_conf=0.5, preview=False))
         status("watching the stove")
         steps["stove"](Namespace(video=str(video), out=str(work), every=3.0, min_sharp=40.0, describe=True,
-                                 provider="bedrock", region=args.region, model=watch_stove.DEFAULT_MODEL))
+                                 provider="bedrock", region=args.region, model=watch_stove.DEFAULT_MODEL,
+                                 knob=knob))
         status("matching words and gestures")
         steps["align"](Namespace(out_dir=str(work), video=str(video), debug=False))
         status("writing the recipe in English and Hindi")

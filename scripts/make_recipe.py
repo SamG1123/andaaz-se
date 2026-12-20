@@ -290,6 +290,11 @@ SPICES = ("hing", "asafoetida", "haldi", "turmeric", "chilli", "chili", "garam m
 VAGUE_AMOUNTS = ("a little", "little", "some", "a few", "few", "a piece", "a bunch", "to taste", "as needed",
                  "as required", "a lot", "plenty", "lots")
 BIG_AMOUNTS = ("tbsp", "tablespoon", "cup", "handful", "palm", "both hands", "बड़ा चम्मच", "कप", "मुट्ठी")
+# "2-3 spoons", "2 tsp", "3 चम्मच": two or more spoons of a spice from a hand reading is never right.
+MANY_SPOONS = re.compile(r"(?<![\d/.])([2-9]|\d{2,})(\s*(-|–|to)\s*\d+)?\s*(spoons?|tsp|teaspoons?|चम्मच)", re.I)
+# Things a step may use that must then be in the ingredient list, with words that count as naming them.
+MUST_LIST = {"ginger": ("ginger", "adrak"), "garlic": ("garlic", "lahsun"), "green chilli": ("green chilli", "green chili", "hari mirch"),
+             "onion": ("onion", "pyaz"), "coriander leaves": ("coriander", "dhaniya")}
 
 
 def text_fields(r: Recipe):
@@ -331,11 +336,17 @@ def problems(r: Recipe, lang: str = "en") -> list[str]:
                            f"from {near[0].name}, which she named: it is almost certainly the same thing. Remove this "
                            f"entry. If you truly think a second, different thing went in, move it to unclear as a "
                            f"question instead.")
+        listed = " ".join(i.name.lower() for i in r.ingredients)
+        for name, words in MUST_LIST.items():
+            used = [n + 1 for n, st in enumerate(r.steps) if any(w in st.instruction.lower() for w in words)]
+            if used and not any(w in listed for w in words):
+                out.append(f"Step {used[0]} uses {name}, but it is not in the ingredients: add it (source filled_in "
+                           f"with a typical amount if she gave none, and ask her).")
         asked = " ".join(r.unclear).lower()
         for i in r.ingredients:
             name = i.name.lower()
             if (i.source == "gesture" and any(sp in name for sp in SPICES)
-                    and any(b in i.amount.lower() for b in BIG_AMOUNTS)):
+                    and (any(b in i.amount.lower() for b in BIG_AMOUNTS) or MANY_SPOONS.search(i.amount))):
                 out.append(f"{i.name}: '{i.amount}' from a hand reading makes no sense for a spice. Fill a typical "
                            f"amount (source filled_in) and ask her.")
             amount = i.amount.lower().strip()

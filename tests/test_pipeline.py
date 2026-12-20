@@ -1221,3 +1221,40 @@ def test_worker_key_mode_and_container_browser_flags(monkeypatch, tmp_path):
     monkeypatch.delenv("ANDAAZ_NO_SANDBOX")
     make_cookbook.print_pdf(html, tmp_path / "c.pdf", "chrome", run=fake_run)
     assert "--no-sandbox" not in calls[1]
+
+
+def test_knob_from_the_page_travels_with_the_upload(monkeypatch):
+    import base64
+    monkeypatch.setenv("BUCKET", "demo-bucket")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "example")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.setattr(app, "_s3", None)
+    body = json.dumps({"knob": "right = off,\n top = high; left = medium"})
+    event = {"requestContext": {"http": {"method": "POST"}}, "rawPath": "/upload", "queryStringParameters": {},
+             "isBase64Encoded": True, "body": base64.b64encode(body.encode()).decode()}
+    up = json.loads(app.handler(event, None)["body"])
+    assert up["fields"]["x-amz-meta-knob"] == "right = off, top = high; left = medium"
+    no_knob = json.loads(call("POST", "/upload")["body"])
+    assert "x-amz-meta-knob" not in no_knob["fields"]
+    monkeypatch.setattr(app, "_s3", None)
+
+    class S3:
+        def head_object(self, Bucket, Key):
+            return {"Metadata": {"knob": "right%20%3D%20off"}}
+    assert worker.uploaded_knob(S3(), "b", "aaaaaaaaaaaa") == "right = off"
+
+
+def test_spoons_of_spice_from_hands_and_missing_ingredients_are_flagged():
+    r = make_recipe.Recipe(title="x", ingredients=[
+        {"name": "asafoetida (hing)", "amount": "about 2-3 spoons", "source": "gesture"},
+        {"name": "salt", "amount": "1/2 spoon", "source": "said"},
+        {"name": "red chili powder", "amount": "1 spoon", "source": "said"}],
+        steps=[{"instruction": "Grind the peas with ginger and green chillies.", "her_words": "", "source": "her_words"}],
+        unclear=["hing?"])
+    found = " | ".join(make_recipe.problems(r))
+    assert "asafoetida (hing): 'about 2-3 spoons' from a hand reading makes no sense" in found
+    assert "uses ginger, but it is not in the ingredients" in found
+    assert "uses green chilli, but it is not in the ingredients" in found
+    assert "salt" not in found
+    assert not make_recipe.MANY_SPOONS.search("1/2 spoon") and not make_recipe.MANY_SPOONS.search("1.5 tsp")

@@ -71,6 +71,20 @@ def cookbook_links(bucket, vid):
     return out
 
 
+def upload_knob(event) -> str:
+    """The knob description from the upload request, made safe for S3 metadata (ASCII, short)."""
+    import base64
+    from urllib.parse import quote
+    body = event.get("body") or ""
+    if event.get("isBase64Encoded"):
+        body = base64.b64decode(body).decode("utf-8", "replace")
+    try:
+        text = str(json.loads(body).get("knob") or "") if body else ""
+    except (ValueError, AttributeError):
+        text = ""
+    return quote(" ".join(text.split())[:300], safe=" ,.;:=()-'")
+
+
 def key_ok(event):
     want = os.environ.get("UPLOAD_KEY", "")
     if not want:
@@ -92,10 +106,12 @@ def handler(event, context):
         if not key_ok(event):
             return respond(403, {"error": "this page needs its access key: open the link you were given"})
         vid = uuid.uuid4().hex[:12]
+        knob = upload_knob(event)  # how her stove's knob turns, if the uploader said; travels with the video
+        fields = {"Content-Type": "video/mp4", **({"x-amz-meta-knob": knob} if knob else {})}
         form = s3().generate_presigned_post(
             Bucket=bucket, Key=f"uploads/{vid}.mp4",
-            Fields={"Content-Type": "video/mp4"},
-            Conditions=[{"Content-Type": "video/mp4"}, ["content-length-range", 1, max_bytes]],
+            Fields=fields,
+            Conditions=[{k: v} for k, v in fields.items()] + [["content-length-range", 1, max_bytes]],
             ExpiresIn=600,
         )
         return respond(200, {"id": vid, "url": form["url"], "fields": form["fields"]})
@@ -129,6 +145,8 @@ PAGE = """<!doctype html>
 </style></head><body>
 <h1>Andaaz Se</h1><p class="sub">Upload a video of an elder cooking in Hindi. Get a recipe a beginner can follow, with her "itna sa" turned into amounts.</p>
 <div class="box"><input type="file" id="file" accept="video/*"> <button id="go">Upload</button>
+<p><label for="knob">Flame hidden? How does the stove knob turn (optional):</label><br>
+<textarea id="knob" rows="2" style="width:100%" placeholder="e.g. counter-clockwise: right = off, top-right = low, top = high, left = medium"></textarea></p>
 <p id="msg"></p></div>
 <div id="out"></div>
 <script>
@@ -150,6 +168,8 @@ const L = {
        heat: {on_screen: " (वीडियो में दिखा)", filled_in: " (अंदाज़ से)", told_later: " (बाद में बताया)", said: " (उन्होंने बताया)"}}};
 let last = null;
 const fail = text => { $("msg").textContent = text; $("go").disabled = false; };
+$("knob").value = localStorage.getItem("andaaz-knob") || "";  // the same stove next time
+$("knob").onchange = () => localStorage.setItem("andaaz-knob", $("knob").value);
 // Big phone videos are shrunk in the browser before upload: 720p is all the pipeline uses, and it uploads
 // several times faster. Uses the browser's own video encoder (WebCodecs) through Mediabunny.
 const MB = 1024 * 1024, SHRINK_OVER = 120 * MB;
@@ -183,7 +203,8 @@ $("go").onclick = async () => {
   }
   $("go").disabled = true; $("msg").textContent = "Uploading...";
   try {
-    const res = await fetch("upload?key=" + encodeURIComponent(key), {method: "POST"});
+    const res = await fetch("upload?key=" + encodeURIComponent(key),
+      {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({knob: $("knob").value})});
     const up = await res.json();
     if (!res.ok) return fail(up.error || "Could not start the upload (" + res.status + ").");
     const form = new FormData();

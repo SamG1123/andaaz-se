@@ -258,15 +258,19 @@ def ensure_worker(session, bucket: str, region: str, image: str | None = None, m
     image = image or push_image(session.client("ecr"), region)
     ecs = session.client("ecs")
     cluster = ecs.create_cluster(clusterName=NAME)["cluster"]["clusterArn"]  # returns the existing one if there
-    # 2 vCPU / 4 GB: hand tracking is the heavy part. Billed only while a video is being processed.
+    # 4 vCPU / 8 GB: re-encoding and hand tracking both use the cores, so a run takes about half as long for
+    # about the same price. Billed only while a video is being processed.
     taskdef = ecs.register_task_definition(
-        family=WORKER, networkMode="awsvpc", requiresCompatibilities=["FARGATE"], cpu="2048", memory="4096",
+        family=WORKER, networkMode="awsvpc", requiresCompatibilities=["FARGATE"], cpu="4096", memory="8192",
         runtimePlatform={"cpuArchitecture": "X86_64", "operatingSystemFamily": "LINUX"},
         executionRoleArn=execution, taskRoleArn=task,
         containerDefinitions=[{
             "name": WORKER, "image": image, "essential": True,
             "environment": [{"name": "AWS_REGION", "value": region}, {"name": "AWS_DEFAULT_REGION", "value": region},
-                            {"name": "ANDAAZ_BEDROCK_MODEL", "value": model}],
+                            {"name": "ANDAAZ_BEDROCK_MODEL", "value": model},
+                            # the stove used when the uploader doesn't describe one (set before deploying)
+                            *([{"name": "ANDAAZ_KNOB", "value": os.environ["ANDAAZ_KNOB"]}]
+                              if os.environ.get("ANDAAZ_KNOB") else [])],
             "logConfiguration": {"logDriver": "awslogs", "options": {
                 "awslogs-group": LOG_GROUP, "awslogs-region": region, "awslogs-stream-prefix": "worker"}}}],
     )["taskDefinition"]["taskDefinitionArn"]

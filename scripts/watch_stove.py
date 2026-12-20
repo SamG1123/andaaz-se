@@ -67,7 +67,8 @@ For each frame, look at the stove, the pan and her hands. Answer with a JSON arr
  "adding": "<if something is going into the pan in this frame: what it looks like, e.g. 'yellow powder', 'white grains', 'chopped green leaves', 'pale liquid'; else empty>",
  "add_how": "<if adding: how, e.g. 'pinch from fingers', 'one spoon', 'poured from a small bowl', 'handful'; else empty>",
  "evidence": "<what you saw that shows the heat, under 12 words>"}
-Judge heat from the flame size and colour, or a knob, dial or induction display if one shows. Use "unknown" when none
+Judge heat from the flame size and colour, or a knob, dial or induction display if one shows. Use heat_from "flame"
+only when you can actually see the flame in this frame; a pan sitting on the burner is not a flame reading. Use "unknown" when none
 of these can be seen, or a hand covers the knob. Knobs differ between stoves: if you have no description of this one
 and cannot tell its marks, use "unknown" rather than guess. A stove is not "off" while food in the pan is frying,
 being stirred or having things added: if the knob seems to say off then, use "unknown". Describe added things by how they look; do not name an ingredient
